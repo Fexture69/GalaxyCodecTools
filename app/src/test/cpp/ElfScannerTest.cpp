@@ -1516,7 +1516,35 @@ void checkAdaptive() {
 }
 }
 
+static void checkE2sProfile() {
+  Image image{};
+  std::strcpy(image.buildId, "e3ea020fc78ad1fdd87ca24a21ff07c1");
+  Targets t{};
+  t.supported = 1;
+  t.create = 2;
+  t.sinkSupported = 3;
+  t.getDecoder = 4;
+  t.aacSinkCtor = 5;
+  t.hasAptxHdGate = t.hasLhdcv5Gate = t.hasOpusGate = true;
+  t.sinkSbcIndex = 13;
+  t.sinkAacIndex = 14;
+  t.sinkOpusIndex = 15;
+  assert(matchesE2sStack(image, t));
+  auto incomplete = t;
+  incomplete.hasOpusGate = false;
+  assert(!matchesE2sStack(image, incomplete));
+  incomplete = t;
+  incomplete.sinkAacIndex = 13;
+  assert(!matchesE2sStack(image, incomplete));
+  incomplete = t;
+  incomplete.conflictMask = SupportBit;
+  assert(!matchesE2sStack(image, incomplete));
+  image.buildId[0] = '0';
+  assert(!matchesE2sStack(image, t));
+}
+
 int main() {
+  checkE2sProfile();
   checkBluetoothProperties();
   checkRepeatedVoiceCallsWithDefaultArgument();
   checkLeAudioContextOverride();

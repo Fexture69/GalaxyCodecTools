@@ -20,6 +20,7 @@ internal const val KEEP_HIGH_QUALITY_IN_VOIP_KEY = "keepHighQualityInVoip"
 internal const val DISABLE_BLUETOOTH_MIC_KEY = "disableBluetoothMic"
 internal const val AURACAST_HIGH_QUALITY_KEY = "leAudioAuracastHighQuality"
 internal const val LE_AUDIO_CODEC_EXTENSION_KEY = "leAudioCodecExtension"
+internal const val LHDC_BITRATE_KEY = "lhdcBitrate"
 internal const val HFP_STATE_KEY = "hfpState"
 
 class ConfigProvider : ContentProvider() {
@@ -103,6 +104,9 @@ class ConfigProvider : ContentProvider() {
                 if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
                     val report = store.snapshot()
                     val status = report.status
+                    if (E2sProfile.active && status["is_supported"] != "1") {
+                        putBoolean("masterEnabled", false)
+                    }
                     putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial"))
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&

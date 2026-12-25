@@ -25,7 +25,7 @@ internal object DiagnosticReportBuilder {
             "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockAptxLl" to unlockAptxLl,
-            "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
+            "unlockLhdcv5" to unlockLhdcv5, LHDC_BITRATE_KEY to lhdcBitrate.name, "unlockOpus" to unlockOpus,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
             "preset" to preset.name, "custom" to custom.toSortedMap(),
             "a2dpSinkMode" to a2dpSinkMode, "unlockSinkOpus" to unlockSinkOpus,

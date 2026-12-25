@@ -144,7 +144,10 @@ internal class NativeBridge(val loader: ClassLoader) {
     }
 
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
-    fun load() { bindings.getMethod("load").invoke(null) }
+    fun load() {
+        bindings.getMethod("load").invoke(null)
+        if (E2sProfile.active) bindings.getMethod("useE2sProfile").invoke(null)
+    }
     fun configure(s: CodecSettings) {
         runCatching { configureCallAudio?.invoke(null, s.keepHighQualityInVoipActive || s.disableBluetoothMicActive) }
             .onFailure { hookWarning("configureCallAudio", it) }
@@ -238,7 +241,7 @@ class HookEntry : XposedModule() {
         val detail = if (context.packageName == SETTINGS) {
             "companion=${SnapdragonGuard.companionState(props).name.lowercase()}(${SnapdragonGuard.companionVersionCode(props)})"
         } else props.summary()
-        context.diagnostic("SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
+        context.diagnostic(if (E2sProfile.active) "E2sProfile" else "SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
     }
 
     private fun withApplication(target: String, action: (Application) -> Unit) {
@@ -262,7 +265,7 @@ class HookEntry : XposedModule() {
                     requireMainProcess = true,
                 )) return
             val props = SnapdragonGuard.properties()
-            if (!SnapdragonGuard.supported(props)) {
+            if (!E2sProfile.active && !SnapdragonGuard.supported(props)) {
                 // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
                 withApplication(target) { app ->
                     recordStart(app, false, props)
@@ -304,13 +307,13 @@ class HookEntry : XposedModule() {
         val context = pending.app
         val loader = pending.loader
         val props = SnapdragonGuard.properties()
-        val supported = SnapdragonGuard.supported(props)
+        val supported = E2sProfile.active || SnapdragonGuard.supported(props)
         fun stop(reason: String, detail: String = "") {
             context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
             if (context.packageName == SETTINGS) return context.reportSettings(reason)
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
-                snapdragonSupported = supported, properties = props.summary()).bundle())
+                snapdragonSupported = SnapdragonGuard.supported(props), properties = props.summary()).bundle())
         }
         val data = if (supported) context.readConfiguration() else null
         if (supported && data == null) {
@@ -485,7 +488,7 @@ class HookEntry : XposedModule() {
             }
             when (param.processName) {
                 SETTINGS -> {
-                    check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
+                    check(E2sProfile.active || SnapdragonGuard.supported(SnapdragonGuard.properties()))
                     @Suppress("UNCHECKED_CAST")
                     val flags = saved[3] as WeakHashMap<Any, BooleanArray>
                     val initial = context.readConfiguration()?.let { DialogCodecTypes.read(it::getBoolean) }

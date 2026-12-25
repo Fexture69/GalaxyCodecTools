@@ -2,12 +2,20 @@ package net.ryuya_dev.galaxycodectools
 
 internal enum class PriorityPreset { STOCK_ORDER, UNIVERSAL_HQ, LOW_LATENCY, CUSTOM }
 
+internal enum class LhdcBitrate(val qualityIndex: Int) {
+    AUTO(9),
+    MID_500(6),
+    HIGH_900(7),
+    HIGH_1000(8),
+}
+
 internal data class CodecSettings(
     val masterEnabled: Boolean = true,
     val unlockAptxAdaptive: Boolean = false,
     val unlockAptxLl: Boolean = false,
     val unlockAptxHd: Boolean = true,
     val unlockLhdcv5: Boolean = true,
+    val lhdcBitrate: LhdcBitrate = LhdcBitrate.AUTO,
     val unlockOpus: Boolean = false,
     val offloadAptxHd: Boolean = true,
     val offloadAac: Boolean = false,
@@ -60,9 +68,32 @@ internal class LhdcLatencyAttempts<D : Any> {
     }
 }
 
+internal class LhdcBitrateAttempts<D : Any> {
+    private val targets = mutableMapOf<D, LhdcBitrate>()
+
+    @Synchronized fun reset(device: D? = null) {
+        if (device == null) targets.clear() else targets.remove(device)
+    }
+
+    @Synchronized fun request(device: D, currentSpecific1: Long, target: LhdcBitrate): Long? {
+        if (CodecPolicy.lhdcV5QualityIndex(currentSpecific1) == target.qualityIndex ||
+            targets[device] == target) return null
+        targets[device] = target
+        return CodecPolicy.lhdcV5QualitySpecific1(target)
+    }
+}
+
 internal object CodecPolicy {
+    const val LHDCV5_QUALITY_TAG = 0x8000L
+    const val LHDCV5_QUALITY_TAG_MASK = 0xC000L
     const val LHDCV5_LL_TAG = 0x5C000000L
     const val LHDCV5_LL_MASK = 0xFF000001L
+
+    fun lhdcV5QualitySpecific1(bitrate: LhdcBitrate): Long =
+        LHDCV5_QUALITY_TAG or bitrate.qualityIndex.toLong()
+
+    fun lhdcV5QualityIndex(specific1: Long): Int? =
+        if ((specific1 and LHDCV5_QUALITY_TAG_MASK) == LHDCV5_QUALITY_TAG) (specific1 and 0xFFL).toInt() else null
 
     fun lhdcV5LowLatencySpecific2(current: Long, enable: Boolean): Long =
         (current and LHDCV5_LL_MASK.inv()) or LHDCV5_LL_TAG or if (enable) 1L else 0L

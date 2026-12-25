@@ -35,7 +35,7 @@ android {
         minSdk = 34
         targetSdk = 37
         versionCode = 55
-        versionName = "0.3.31"
+        versionName = "0.3.31-e2s.5"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -103,24 +103,45 @@ android {
 }
 
 // NDK の解決とパッチャーの生成はアセットが必要なときだけ行う。
+data class CompanionToolchain(val compiler: File, val compilerArgs: List<String>, val strip: File)
+
+// NDK の bin には Linux / macOS ではラッパースクリプト (aarch64-linux-android34-clang++)、
+// Windows ではバッチ (.cmd) とネイティブ clang++.exe が入っている。Windows の Exec は
+// スクリプトを起動できないため、ホスト側の .exe を使い --target で arm64 Android 34 を指定する。
+// Linux / macOS は従来どおりラッパーを使うので挙動は変わらない。
 val companionTools = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
-    ndk.dir("toolchains/llvm/prebuilt").asFile.listFiles().orEmpty()
-        .map { it.resolve("bin") }
-        .firstOrNull { it.resolve("aarch64-linux-android34-clang++").canExecute() && it.resolve("llvm-strip").canExecute() }
-        ?: error("NDK に arm64 用のコンパイラと llvm-strip が見つかりません")
+    val binDirs = ndk.dir("toolchains/llvm/prebuilt").asFile.listFiles().orEmpty().map { it.resolve("bin") }
+    binDirs.firstNotNullOfOrNull { bin ->
+        val strip = listOf("llvm-strip.exe", "llvm-strip")
+            .map { bin.resolve(it) }
+            .firstOrNull { it.canExecute() }
+            ?: return@firstNotNullOfOrNull null
+        val hostCompiler = listOf("clang++.exe", "clang.exe")
+            .map { bin.resolve(it) }
+            .firstOrNull { it.canExecute() }
+        if (hostCompiler != null) {
+            CompanionToolchain(hostCompiler, listOf("--target=aarch64-linux-android34"), strip)
+        } else {
+            bin.resolve("aarch64-linux-android34-clang++")
+                .takeIf { it.canExecute() }
+                ?.let { CompanionToolchain(it, emptyList(), strip) }
+        }
+    } ?: error("NDK に arm64 用のコンパイラと llvm-strip が見つかりません")
 }
 val companionBinary = layout.buildDirectory.file("intermediates/companion/codec_patcher")
 val compileCompanionPatcher = tasks.register<Exec>("compileCompanionPatcher") {
     val sources = listOf("codec_patcher", "patch_bt_audio_hal", "patch_bt_nvm", "patch_audio_policy")
         .map { companionDir.resolve("patcher/$it.cpp") }
-    val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
+    val toolchain = companionTools.get()
+    val compiler = toolchain.compiler
     inputs.files(sources, compiler)
     outputs.file(companionBinary)
-    commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
+    commandLine(compiler, *toolchain.compilerArgs.toTypedArray(),
+        "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
         "-Wl,-z,max-page-size=16384", *sources.toTypedArray(), "-o", companionBinary.get().asFile)
 }
 val stripCompanionPatcher = tasks.register<Exec>("stripCompanionPatcher") {
-    val strip = companionTools.get().resolve("llvm-strip")
+    val strip = companionTools.get().strip
     val binary = layout.buildDirectory.file("intermediates/companion/stripped/codec_patcher")
     inputs.files(compileCompanionPatcher, strip)
     outputs.file(binary)

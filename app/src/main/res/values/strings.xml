@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Galaxy Codec Tools</string>
-    <string name="module_description">A2DP and LE Audio codec controls and audio offload for Snapdragon Galaxy devices</string>
+    <string name="module_description">A2DP software codecs on Galaxy S24+ EZK1 and codec controls on Snapdragon Galaxy devices</string>
     <string name="settings">Settings</string>
     <string name="catalog">Codecs</string>
     <string name="diagnostics">Diagnostics</string>
@@ -173,6 +173,13 @@
     <string name="lossless_hits">aptX Adaptive 44.1 kHz · HAL configurations %1$s · Last rate %2$s Hz (QHS off, standard BR/EDR)</string>
     <string name="unlock_hd">Play 24-bit audio on supported devices.</string>
     <string name="unlock_lhdc">Use the built-in software encoder.</string>
+    <string name="lhdc_bitrate">LHDC v5 bitrate</string>
+    <string name="lhdc_bitrate_auto">Auto</string>
+    <string name="lhdc_bitrate_500">500</string>
+    <string name="lhdc_bitrate_900">900</string>
+    <string name="lhdc_bitrate_1000">1000</string>
+    <string name="lhdc_bitrate_hint">Target bitrate in kbps. Reapplies automatically when earbuds reconnect. Requires Hi-Res mode enabled on earbuds for 900–1000 kbps.</string>
+    <string name="lhdc_bitrate_saved">LHDC v5 bitrate saved. Applies now or on next reconnect.</string>
     <string name="unlock_opus">For Opus receivers. Calls are unaffected.</string>
     <string name="playback_tuning">Playback tuning</string>
     <string name="fast_sample_rate_summary">Shorten gaps when switching A2DP sample rates.</string>
@@ -325,4 +332,7 @@
     <string name="diagnostic_clear_failed">Could not clear the log.</string>
     <string name="diagnostic_model">Model: %1$s · One UI: %2$s</string>
     <string name="diagnostic_missing_hooks">Missing hooks</string>
+    <string name="e2s_profile">Exynos 2400</string>
+    <string name="e2s_hint">Experimental S24+ software codecs. Enable one codec at a time, then restart Bluetooth. Hardware offload stays at Samsung defaults.</string>
+    <string name="e2s_mismatch">Bluetooth library mismatch. Software codec hooks are inactive.</string>
 </resources>

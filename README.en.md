@@ -1,5 +1,7 @@
 # Galaxy Codec Tools
 
+> For the experimental SM-S926B build, follow the [Exynos EZK1 setup and test guide](docs/EXYNOS-E2S.md). The Snapdragon instructions below describe upstream.
+
 [日本語](README.md) · English
 
 **Latest release `v0.3.29`**

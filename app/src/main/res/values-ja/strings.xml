@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Galaxy Codec Tools</string>
-    <string name="module_description">Snapdragon 搭載 Galaxy 向けの A2DP・LE Audio コーデック制御とオフロード拡張</string>
+    <string name="module_description">Galaxy S24+ EZK1 の A2DP ソフトウェアコーデックと Snapdragon 搭載 Galaxy のコーデック設定</string>
     <string name="settings">設定</string>
     <string name="catalog">対応一覧</string>
     <string name="diagnostics">診断</string>
@@ -173,6 +173,13 @@
     <string name="lossless_hits">aptX Adaptive 44.1 kHz HAL 設定 %1$s 回 · 直近 %2$s Hz（QHS 無効・通常の BR/EDR）</string>
     <string name="unlock_hd">対応機器で 24 ビット音声を再生します。</string>
     <string name="unlock_lhdc">内蔵のソフトウェアエンコーダーを使います。</string>
+    <string name="lhdc_bitrate">LHDC v5 ビットレート</string>
+    <string name="lhdc_bitrate_auto">自動</string>
+    <string name="lhdc_bitrate_500">500</string>
+    <string name="lhdc_bitrate_900">900</string>
+    <string name="lhdc_bitrate_1000">1000</string>
+    <string name="lhdc_bitrate_hint">目標ビットレート（kbps）。再接続時に自動で再適用されます。900〜1000 kbps にはイヤホン側でハイレゾモードを有効にしてください。</string>
+    <string name="lhdc_bitrate_saved">LHDC v5 ビットレートを保存しました。今すぐ、または次回再接続時に適用されます。</string>
     <string name="unlock_opus">Opus 対応機器向け。通話音声は変わりません。</string>
     <string name="playback_tuning">再生チューニング</string>
     <string name="fast_sample_rate_summary">A2DP の kHz 切替時の無音時間を短縮します。</string>
@@ -325,4 +332,7 @@
     <string name="diagnostic_clear_failed">ログをクリアできませんでした。</string>
     <string name="diagnostic_model">機種：%1$s · One UI：%2$s</string>
     <string name="diagnostic_missing_hooks">未登録のフック</string>
+    <string name="e2s_profile">Exynos 2400</string>
+    <string name="e2s_hint">S24+ 用の試験的なソフトウェアコーデックです。1 つずつ有効にして Bluetooth を再起動してください。ハードウェアオフロードは標準のままです。</string>
+    <string name="e2s_mismatch">Bluetooth ライブラリが一致しないため、コーデックフックは無効です。</string>
 </resources>

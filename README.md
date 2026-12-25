@@ -1,5 +1,7 @@
 # Galaxy Codec Tools
 
+> SM-S926B 試験版については [Exynos EZK1 の設定とテスト手順](docs/EXYNOS-E2S.md) を参照してください。以下は Snapdragon 向けの説明です。
+
 日本語 · [English](README.en.md)
 
 **最新版 `v0.3.29`**

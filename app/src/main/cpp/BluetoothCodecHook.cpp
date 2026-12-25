@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include "AacSinkDecoder.h"
 #include "LeAudioVoipContext.h"
+#include "Lhdcv5OverflowPatch.h"
 #include "SinkCodecPolicy.h"
 #include <algorithm>
 #ifdef __ANDROID__
@@ -40,7 +41,11 @@ using LeAudioEncodingMetadata = void (*)(void *, const void *);
 using SysPropOptionalBool = uint16_t (*)(const char *);
 using OsiPropGetBool = bool (*)(const char *, bool);
 
+std::atomic<bool> e2sProfile{};
 std::atomic<bool> masterEnabled{}, unlockAptxHd{}, unlockLhdcv5{}, unlockOpus{}, offloadAptxHd{};
+std::atomic<bool> lhdcv5OvfExamined{}, lhdcv5OvfPatched{};
+std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfApplied{};
+std::atomic<const char *> lhdcv5OvfError{"none"};
 std::atomic<bool> offloadLdac{}, ldacExamined{}, playbackScanned{};
 std::atomic<uint64_t> ldacHalFallbackHits{};
 std::atomic<bool> unlockSinkOpus{}, unlockSinkAac{};
@@ -1308,7 +1313,7 @@ void installAptxLlHooks(const AptxAdaptiveTargets &t) noexcept {
 
 // どの機能を先に有効にしても、フック前の探索結果を再利用する。
 void attemptPlaybackHooks() noexcept {
-  if (!enabled()) return;
+  if (e2sProfile || !enabled()) return;
   const bool wantAdaptive = targets.create && unlockAptxAdaptive && !adaptiveExamined;
   const bool wantLl = targets.create && unlockAptxLl && !aptxLlExamined;
   const bool wantLdac = offloadLdac && !ldacExamined;
@@ -1338,6 +1343,43 @@ void attemptPlaybackHooks() noexcept {
     if (!(wantAdaptive && aptxAdReady) && adaptive.hasLdacLayout())
       installDiagnostic("halClientStartSession", adaptive.halClientStartSession,
                         halClientStartSessionHook, originalStartSession, {});
+  }
+}
+
+// Rust 製 LHDCv5 エンコーダーの panic 検査を、有効化時に一度だけ調べて書き換える。
+void attemptLhdcv5OverflowPatch() noexcept {
+  if (!enabled() || !unlockLhdcv5.load() || !targets.hasLhdcv5Gate) return;
+  if (lhdcv5OvfExamined.exchange(true)) return;
+  const auto plan = findLhdcv5OverflowChecks(image);
+  lhdcv5OvfFound = plan.count;
+  if (plan.overflowed) {
+    lhdcv5OvfError = "too_many";
+    recordEvent("LHDCV5_OVF", "ok=0 found=%zu err=too_many", plan.count);
+  } else if (plan.count == 0) {
+    lhdcv5OvfError = "not_needed";
+    recordEvent("LHDCV5_OVF", "ok=0 found=0 err=not_needed");
+  } else {
+    const auto res = applyLhdcv5OverflowPatch(image, plan);
+    lhdcv5OvfApplied = res.patched;
+    lhdcv5OvfPatched = res.ok;
+    lhdcv5OvfError = res.error;
+    recordEvent("LHDCV5_OVF", "ok=%d found=%zu patched=%zu err=%s", res.ok, plan.count, res.patched, res.error);
+  }
+  const auto halPatch = findLhdcv5SehSetupCodecPatch(image);
+  if (halPatch.valid()) {
+    const auto halRes = applyLhdcv5SehSetupCodecPatch(image, halPatch);
+    recordEvent("LHDCV5_HAL", "ok=%d rva=0x%llx err=%s", halRes.ok,
+                static_cast<unsigned long long>(image.rva(halPatch.pc)), halRes.error);
+  } else {
+    recordEvent("LHDCV5_HAL", "ok=0 rva=0x0 err=not_needed");
+  }
+  const auto enqPatch = findLhdcv5EnqueueDualAudioPatch(image);
+  if (enqPatch.valid()) {
+    const auto enqRes = applyLhdcv5EnqueueDualAudioPatch(image, enqPatch);
+    recordEvent("LHDCV5_ENQ", "ok=%d rva=0x%llx err=%s", enqRes.ok,
+                static_cast<unsigned long long>(image.rva(enqPatch.pc)), enqRes.error);
+  } else {
+    recordEvent("LHDCV5_ENQ", "ok=0 rva=0x0 err=not_needed");
   }
 }
 
@@ -1384,8 +1426,16 @@ bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprot
 
 void installTargets() noexcept {
   Transaction tx{};
+  const bool softwareOnly = e2sProfile.load();
+  if (softwareOnly && !matchesE2sStack(image, targets)) {
+    state = "signature_not_found";
+    coreFailStep = "e2s_stack";
+    coreFailRc = -1;
+    recordEvent("HOOK", "e2s stack mismatch mask=%x conflicts=%x", targets.foundMask, targets.conflictMask);
+    return;
+  }
   // 通話コンテキストの登録と解除は A2DP 本体の成否から独立させる。
-  if (targets.leAudioContextOverride || targets.leAudioEncodingMetadata) {
+  if (!softwareOnly && (targets.leAudioContextOverride || targets.leAudioEncodingMetadata)) {
     const auto backend = callAudioBackend();
     installDiagnostic("leAudioContextOverride", targets.leAudioContextOverride,
                       leAudioContextOverrideHook, originalLeAudioContextOverride, tx, backend);
@@ -1403,16 +1453,18 @@ void installTargets() noexcept {
   try {
     if (tx.add("supported", targets.supported, supported, originalSupport) &&
         tx.add("create", targets.create, createCodec, originalCreate) &&
-        tx.add("update", targets.update, updateHal, originalUpdate) &&
+        (softwareOnly || tx.add("update", targets.update, updateHal, originalUpdate)) &&
         tx.add("sinkSupported", targets.sinkSupported, sinkCodecSupported, originalSinkSupported) &&
         tx.add("getDecoder", targets.getDecoder, getDecoderInterface, originalGetDecoder) &&
         (targets.supported || patchInlineGates(image, targets))) {
       coreFailStep = "none";
       coreFailRc = 0;
       ready = true;
-      state = targets.create && targets.update && targets.sinkSupported && targets.getDecoder
+      state = targets.create && (softwareOnly || targets.update) && targets.sinkSupported && targets.getDecoder
                   ? "installed" : "partial";
       recordEvent("HOOK", "core=%s", state.load());
+      attemptLhdcv5OverflowPatch();
+      if (softwareOnly) return;
       installDiagnostic("avdtMsgPrsCfg", targets.avdtMsgPrsCfg, avdtMsgPrsCfgHook, originalAvdtPrs, tx);
       installDiagnostic("avdtMsgBldCfg", targets.avdtMsgBldCfg, avdtMsgBldCfgHook, originalAvdtBld, tx);
       if (targets.avdtSetconfigRej != targets.avdtSetconfigRsp) {
@@ -1444,6 +1496,7 @@ void attempt() noexcept {
   if (!masterEnabled || !installHook.load()) return;
   if (examined) {
     attemptPlaybackHooks();
+    attemptLhdcv5OverflowPatch();
     return;
   }
   const auto candidate = findImage();
@@ -1496,6 +1549,12 @@ LibraryLoaded native_init(const NativeApi *api) {
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_useE2sProfile(JNIEnv *, jclass) {
+  // Selected before the first configure call. The Bluetooth process owns a single bridge.
+  e2sProfile = true;
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
     JNIEnv *, jclass, jboolean master, jboolean hd, jboolean lhdc, jboolean opus, jboolean offload,
     jint priority, jboolean ldac) {
@@ -1511,7 +1570,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadAptxHd = offload;
   offloadLdac = ldac;
   masterEnabled = master;
-  if (master && (!examined || (ldac && !ldacExamined)))
+  if (master && (!examined || (ldac && !ldacExamined) || (lhdc && !lhdcv5OvfExamined)))
     requestInstall();
 }
 
@@ -1662,7 +1721,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "hal_upd_cfg_atag=%d;hal_upd_cfg_ctype=%d;hal_upd_cfg_stag=%d;"
       "hal_start_ses_type=%d;hal_start_ses_atag=%d;hal_start_ses_ctype=%d;hal_start_ses_stag=%d;"
       "hal_start_ses_hz=%d;ldac_hal_fb_hits=%llu;aptx_ad_hal_cap_ext_ver=%u;"
-      "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
+      "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x"
+      ";lhdcv5_ovf_found=%zu;lhdcv5_ovf_patched=%zu;lhdcv5_ovf_err=%s",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
       active && scan.inlineGates(), active && originalCreate.load(),
@@ -1739,7 +1799,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       update.config.audioTag, update.config.codecType, update.config.specificTag, session.config.sessionType,
       session.config.audioTag, session.config.codecType, session.config.specificTag, session.config.sampleRateHz,
       static_cast<unsigned long long>(ldacHalFallbackHits.load()),
-      unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
+      unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures,
+      lhdcv5OvfFound.load(), lhdcv5OvfApplied.load(), lhdcv5OvfError.load());
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");
   return env->NewStringUTF(buffer);
 }

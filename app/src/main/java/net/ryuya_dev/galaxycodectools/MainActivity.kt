@@ -268,7 +268,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun preferences() {
-        val updateBanner = companionBanner()
+        val updateBanner = if (E2sProfile.active) null else companionBanner()
         val status = sectionCard(R.string.status_title)
         val badges = status.row()
         val badge = badges.badge()
@@ -291,6 +291,104 @@ class MainActivity : AppCompatActivity() {
         shortcuts.rowButton(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
         shortcuts.rowButton(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
 
+        val updateControls = if (E2sProfile.active) softwareControls() else
+            snapdragonControls(master, requireNotNull(updateBanner))
+
+        val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
+        update = { report ->
+            val known = report.updatedAt > 0
+            val supported = E2sProfile.active || (if (known) report.snapdragonSupported else local)
+            badge.pill(if (E2sProfile.active) R.string.e2s_profile else if (supported) R.string.supported else R.string.status_unsupported,
+                if (supported) Tone.PRIMARY else Tone.ERROR)
+            val state = report.status["state"]
+            val btBlocked = state == "crash_guard"
+            val settingsBlocked = report.settingsState == "crash_guard"
+            val systemBlocked = report.systemState == "crash_guard"
+            val crashGuard = btBlocked || settingsBlocked || systemBlocked
+            reset.isVisible = crashGuard
+            when {
+                crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
+                !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
+                !master.isChecked || state == "disabled" -> module.pill(R.string.status_stopped, Tone.NEUTRAL)
+                !known || state == "waiting_api" || state == "waiting_library" || state == "config_unavailable" ->
+                    module.pill(R.string.status_waiting, Tone.NEUTRAL)
+                report.hookReady && state == "installed" -> module.pill(R.string.running, Tone.SECONDARY)
+                else -> module.pill(R.string.status_partial, Tone.ERROR)
+            }
+            val nativeState = when (state) {
+                "installed" -> R.string.installed
+                "partial" -> R.string.partial
+                "waiting_api", "waiting_library" -> R.string.unknown
+                "signature_not_found" -> R.string.signature_missing
+                "hook_failed", "startup_error", "jni_error" -> R.string.hook_failed
+                "config_unavailable" -> R.string.config_unavailable
+                else -> R.string.missing
+            }
+            val props = deviceProperties(report)
+            summary.text = buildList {
+                if (E2sProfile.active && state == "signature_not_found") add(getString(R.string.e2s_mismatch))
+                if (known) {
+                    add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
+                    add(updated(report))
+                }
+                if (systemBlocked) {
+                    add(getString(R.string.system_blocked))
+                } else if (supported && settings.masterEnabled &&
+                    (settings.fastSampleRateSwitch || settings.keepHighQualityInVoip || settings.disableBluetoothMic)) {
+                    val systemStatus = when (report.systemState.substringBefore(';')) {
+                        "installed" -> R.string.system_running
+                        "partial" -> R.string.system_partial
+                        "unmatched" -> R.string.system_unmatched
+                        else -> R.string.status_system_waiting
+                    }
+                    add(getString(systemStatus))
+                }
+                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
+                    add(getString(R.string.adaptive_bt_toggle_required))
+                if (needsBluetoothToggleForAptxLl(settings, report))
+                    add(getString(R.string.aptx_ll_bt_toggle_required))
+                if (btBlocked) add(getString(R.string.blocked))
+                if (settingsBlocked) add(getString(R.string.settings_blocked))
+            }.joinToString("\n")
+            summary.isVisible = summary.text.isNotEmpty()
+            master.isEnabled = supported
+            val available = supported && master.isChecked
+            updateControls(available, supported, props)
+        }
+    }
+
+    private fun softwareControls(): (Boolean, Boolean, Map<String, String>) -> Unit {
+        val panel = sectionCard(R.string.section_a2dp, R.string.unlock)
+        val controls = panel.childColumn()
+        controls.label(getString(R.string.e2s_hint))
+        controls.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
+            save(settings.copy(unlockAptxHd = it))
+        }
+        controls.divider()
+        val lhdc = controls.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5) {
+            save(settings.copy(unlockLhdcv5 = it))
+        }
+        val lhdcBitrate = controls.lhdcBitrateSection()
+        controls.divider()
+        controls.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus) {
+            save(settings.copy(unlockOpus = it))
+        }
+        val updateCodecs = panel.bindControls(controls) {
+            lhdcBitrate.isVisible = lhdc.isChecked
+        }
+        val updatePriority = priorityCard()
+        val updateSink = sinkCard()
+        appearanceCard()
+        return { available, _, _ ->
+            updateCodecs(available)
+            updatePriority(available)
+            updateSink(available)
+        }
+    }
+
+    private fun snapdragonControls(
+        master: MaterialSwitch, updateBanner: (CompanionOperation?, CompanionStage?) -> Unit,
+    ): (Boolean, Boolean, Map<String, String>) -> Unit {
         val updateLeAudio = leAudioCard()
         val updateCalls = callsCard()
 
@@ -305,9 +403,10 @@ class MainActivity : AppCompatActivity() {
         unlock.divider()
         val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
         unlock.divider()
-        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
+        val lhdc = unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
             save(settings.copy(unlockLhdcv5 = it))
         }
+        val lhdcBitrate = unlock.lhdcBitrateSection()
         unlock.divider()
         unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus, singleLineHint = true) {
             save(settings.copy(unlockOpus = it))
@@ -321,7 +420,9 @@ class MainActivity : AppCompatActivity() {
             qhs.text to R.string.qhs_hint,
             aptxLl.text to R.string.unlock_aptx_ll,
         ))
-        val updateCodecs = codecs.bindControls(unlock)
+        val updateCodecs = codecs.bindControls(unlock) {
+            lhdcBitrate.isVisible = lhdc.isChecked
+        }
         val updateTuning = playbackTuningCard(hd)
         val updatePriority = priorityCard()
 
@@ -400,64 +501,7 @@ class MainActivity : AppCompatActivity() {
             save(settings.copy(unlockAptxAdaptive = on))
         }
 
-        val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
-        update = { report ->
-            val known = report.updatedAt > 0
-            val supported = if (known) report.snapdragonSupported else local
-            badge.pill(if (supported) R.string.supported else R.string.status_unsupported,
-                if (supported) Tone.PRIMARY else Tone.ERROR)
-            val state = report.status["state"]
-            val btBlocked = state == "crash_guard"
-            val settingsBlocked = report.settingsState == "crash_guard"
-            val systemBlocked = report.systemState == "crash_guard"
-            val crashGuard = btBlocked || settingsBlocked || systemBlocked
-            reset.isVisible = crashGuard
-            when {
-                crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
-                !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
-                !master.isChecked || state == "disabled" -> module.pill(R.string.status_stopped, Tone.NEUTRAL)
-                !known || state == "waiting_api" || state == "waiting_library" || state == "config_unavailable" ->
-                    module.pill(R.string.status_waiting, Tone.NEUTRAL)
-                report.hookReady && state == "installed" -> module.pill(R.string.running, Tone.SECONDARY)
-                else -> module.pill(R.string.status_partial, Tone.ERROR)
-            }
-            val nativeState = when (state) {
-                "installed" -> R.string.installed
-                "partial" -> R.string.partial
-                "waiting_api", "waiting_library" -> R.string.unknown
-                "signature_not_found" -> R.string.signature_missing
-                "hook_failed", "startup_error", "jni_error" -> R.string.hook_failed
-                "config_unavailable" -> R.string.config_unavailable
-                else -> R.string.missing
-            }
-            val props = deviceProperties(report)
-            summary.text = buildList {
-                if (known) {
-                    add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
-                    add(updated(report))
-                }
-                if (systemBlocked) {
-                    add(getString(R.string.system_blocked))
-                } else if (supported && settings.masterEnabled &&
-                    (settings.fastSampleRateSwitch || settings.keepHighQualityInVoip || settings.disableBluetoothMic)) {
-                    val systemStatus = when (report.systemState.substringBefore(';')) {
-                        "installed" -> R.string.system_running
-                        "partial" -> R.string.system_partial
-                        "unmatched" -> R.string.system_unmatched
-                        else -> R.string.status_system_waiting
-                    }
-                    add(getString(systemStatus))
-                }
-                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
-                    add(getString(R.string.adaptive_bt_toggle_required))
-                if (needsBluetoothToggleForAptxLl(settings, report))
-                    add(getString(R.string.aptx_ll_bt_toggle_required))
-                if (btBlocked) add(getString(R.string.blocked))
-                if (settingsBlocked) add(getString(R.string.settings_blocked))
-            }.joinToString("\n")
-            summary.isVisible = summary.text.isNotEmpty()
-            master.isEnabled = supported
-            val available = supported && master.isChecked
+        return { available, supported, props ->
             updateLeAudio(available)
             updateCalls(available)
             updateCodecs(available)
@@ -484,6 +528,37 @@ class MainActivity : AppCompatActivity() {
             controls.enableTree(enabled)
             updateChildren(enabled)
         }
+    }
+
+    private fun LinearLayout.lhdcBitrateSection(): LinearLayout {
+        val section = childColumn()
+        section.subheading(R.string.lhdc_bitrate)
+        val group = MaterialButtonToggleGroup(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        section.addView(group, -1, -2)
+        for (mode in LhdcBitrate.entries) {
+            val button = MaterialButton(this@MainActivity, null, M.attr.materialButtonOutlinedStyle).apply {
+                id = View.generateViewId()
+                setText(when (mode) {
+                    LhdcBitrate.AUTO -> R.string.lhdc_bitrate_auto
+                    LhdcBitrate.MID_500 -> R.string.lhdc_bitrate_500
+                    LhdcBitrate.HIGH_900 -> R.string.lhdc_bitrate_900
+                    LhdcBitrate.HIGH_1000 -> R.string.lhdc_bitrate_1000
+                })
+                setPaddingRelative(dp(4), paddingTop, dp(4), paddingBottom)
+                fitSingleLine()
+            }
+            group.addView(button, LayoutParams(0, -2, 1f))
+            if (settings.lhdcBitrate == mode) group.check(button.id)
+            button.addOnCheckedChangeListener { _, checked ->
+                if (checked) save(settings.copy(lhdcBitrate = mode))
+            }
+        }
+        section.label(getString(R.string.lhdc_bitrate_hint))
+        return section
     }
 
     private fun leAudioCard(): (Boolean) -> Unit {
@@ -674,6 +749,7 @@ class MainActivity : AppCompatActivity() {
         for (entry in CodecCatalog.entries) {
             if (entry.domain != CodecDomain.A2DP) continue
             val index = entry.index ?: continue
+            if (E2sProfile.active && (index == 5 || index == 10)) continue
             val field = TextInputLayout(this)
             field.hint = entry.name.substringBefore(" /")
             val input = TextInputEditText(field.context).apply {
@@ -767,6 +843,7 @@ class MainActivity : AppCompatActivity() {
         if (showMessage) {
             message(when {
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
+                changes.keys == setOf(LHDC_BITRATE_KEY) -> R.string.lhdc_bitrate_saved
                 LE_AUDIO_CODEC_EXTENSION_KEY in changes || "leAudioUnlockOpus" in changes ||
                     ("leAudioEnabled" in changes && next.leAudioUnlockOpus) -> R.string.le_audio_offload_saved
                 AURACAST_HIGH_QUALITY_KEY in changes || "leAudioEnabled" in changes ||
@@ -1046,6 +1123,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkCompanionUpdate(automatic: Boolean) {
+        if (E2sProfile.active) return
         if (CompanionSession.operation.value != null || (automatic && CompanionSession.autoUpdateAttempted)) return
         val props = SnapdragonGuard.properties()
         val state = companionInstallState(props, modulePending)
@@ -1375,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun diagnostics() {
-        val updateAdsp = adspTelemetryCard()
+        val updateAdsp = if (E2sProfile.active) null else adspTelemetryCard()
         val hardware = card(R.string.hardware).reportText()
         val routing = card(R.string.audio_routing).reportText()
         val native = card(R.string.native_hooks).reportText()
@@ -1392,10 +1470,10 @@ class MainActivity : AppCompatActivity() {
         update = { report ->
             val data = report.status
             val props = deviceProperties(report)
-            updateAdsp(props)
+            updateAdsp?.invoke(props)
             val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
             hardware.text = DiagnosticText.clean(listOf(
-                getString(if (compatible) R.string.supported else R.string.unsupported),
+                getString(if (E2sProfile.active) R.string.e2s_profile else if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report, props),
                 props.summary(),
@@ -1465,6 +1543,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine(updated(report))
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
+                if (E2sProfile.active) appendLine("profile=e2s-ezk1-software")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")

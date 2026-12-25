@@ -1701,6 +1701,36 @@ void checkQtiCommands() {
 }
 }
 
+static void checkE2sInstallation() {
+  static unsigned installed = 0;
+  e2sProfile = true;
+  ready = false;
+  originalUpdate = nullptr;
+  installHook = [](void *entry, void *replacement, void **backup) {
+    const auto id = reinterpret_cast<Address>(entry);
+    assert(id >= 1 && id <= 4);
+    installed |= 1u << id;
+    *backup = replacement;
+    return 0;
+  };
+  targets = {.supported = 1, .create = 2, .update = 5, .sinkSupported = 3, .getDecoder = 4};
+  targets.sysPropOptionalBool = 6;
+  targets.osiPropGetBool = 7;
+  targets.leAudioContextOverride = 8;
+  targets.hasAptxHdGate = targets.hasLhdcv5Gate = targets.hasOpusGate = true;
+  targets.sinkSbcIndex = 13;
+  targets.sinkAacIndex = 14;
+  targets.sinkOpusIndex = 15;
+  targets.aacSinkCtor = 9;
+  image.buildId[0] = 0;
+  installTargets();
+  assert(!ready && !installed && std::string_view(state.load()) == "signature_not_found");
+  std::strcpy(image.buildId, "e3ea020fc78ad1fdd87ca24a21ff07c1");
+  installTargets();
+  assert(ready && installed == 0x1e && !originalUpdate.load());
+  assert(std::string_view(state.load()) == "installed");
+}
+
 int main() {
   masterEnabled = true;
   checkInstallation();
@@ -1805,4 +1835,5 @@ int main() {
   checkLeAudioContextOverride();
   checkLeAudioEncodingMetadata();
   checkBluetoothProperties();
+  checkE2sInstallation();
 }
