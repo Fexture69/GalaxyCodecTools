@@ -7,8 +7,8 @@ import android.os.Binder
 import android.os.Bundle
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,19 +52,102 @@ internal class SystemSettingsRefresh(
     }
 }
 
+/** 設定の取得と音声イベントの報告を同じ実行キューで処理する。 */
+internal class SystemAudioSyncQueue(
+    private val schedule: (Long, () -> Unit) -> Future<*>?,
+    private val refreshSettings: () -> Boolean,
+    private val sendReport: () -> Boolean,
+) {
+    @Volatile var retired = false
+        private set
+    @Volatile var blocked = false
+        private set
+    @Volatile private var reportingReady = false
+    private val reportRequested = AtomicLong()
+    private val reportScheduled = AtomicBoolean(false)
+    private val reportBackoff = SyncBackoff(REPORT_DELAY_MS, 60_000L)
+    private val refreshQueued = AtomicBoolean()
+    private val settingsRefresh = SystemSettingsRefresh(
+        retired = { retired },
+        exchange = {
+            // 起動中の要求は初回取得の成功まで残す。以降は設定取得時にも最新の累計を送る。
+            if (reportingReady) reportRequested.set(0L)
+            refreshSettings().also { success -> if (success) reportBackoff.reset() }
+        },
+        schedule = schedule,
+        onReady = ::startReporting,
+    )
+
+    fun start(blocked: Boolean) {
+        this.blocked = blocked
+        // AMS が利用可能になるまで、ヒットがあってもプロバイダーには触れない。
+        schedule(25_000L, settingsRefresh::refresh)
+    }
+
+    // 停止と準備完了が重なっても報告を再開しないよう、この二つの処理だけを直列化する。
+    @Synchronized private fun startReporting() {
+        if (blocked || retired) return
+        reportingReady = true
+        if (reportRequested.get() != 0L) enqueueReport(REPORT_DELAY_MS)
+    }
+
+    fun scheduleAsyncSync(forceReport: Boolean) {
+        if (retired) return
+        if (!forceReport) {
+            reportRequested.set(1L)
+            if (reportingReady && !blocked && !retired) enqueueReport(REPORT_DELAY_MS)
+            return
+        }
+        // 設定変更通知は報告の間隔を待たずに反映する。
+        if (refreshQueued.compareAndSet(false, true)) schedule(0L) {
+            refreshQueued.set(false)
+            settingsRefresh.refresh()
+        }
+    }
+
+    private fun enqueueReport(delayMs: Long) {
+        // 予約済みなら音声スレッドから実行キューのロックを取りに行かない。
+        if (!reportScheduled.compareAndSet(false, true)) return
+        if (retired || blocked || schedule(delayMs, ::flushReport) == null) reportScheduled.set(false)
+    }
+
+    private fun flushReport() {
+        reportScheduled.set(false)
+        if (retired || blocked) return
+        if (reportRequested.getAndSet(0L) == 0L) return
+        if (sendReport()) {
+            reportBackoff.reset()
+            // 送信中に新しい要求が来た場合だけ、次の報告を予約する。
+            if (!retired && !blocked && reportRequested.get() != 0L) enqueueReport(REPORT_DELAY_MS)
+        } else {
+            reportRequested.set(1L)
+            if (!retired && !blocked) enqueueReport(reportBackoff.delayMs())
+        }
+    }
+
+    @Synchronized fun retire() {
+        retired = true
+        reportingReady = false
+        reportScheduled.set(false)
+    }
+
+    private companion object {
+        const val REPORT_DELAY_MS = 5_000L
+    }
+}
+
 /** システム起動中の設定取得と正常起動の確定を音声処理から分離する。 */
 internal class SystemAudioSync(
     private val reportState: () -> String,
     private val applySettings: (Boolean, Boolean, Boolean, Boolean) -> Unit,
 ) {
-    @Volatile private var retired = false
-    private var blocked = false
-    private val settingsRefresh = SystemSettingsRefresh(
-        retired = { retired }, exchange = { sync(readSettings = true) },
-        schedule = ::schedule, onReady = ::startReporting,
+    private val queue = SystemAudioSyncQueue(
+        schedule = ::schedule,
+        refreshSettings = { sync(readSettings = true) },
+        sendReport = { sync(readSettings = false) },
     )
-    private val reportRequested = AtomicLong()
-    private val refreshQueued = AtomicBoolean()
+    private val retired get() = queue.retired
+    private val blocked get() = queue.blocked
     private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "CodecSystemSync").apply { isDaemon = true }
     }
@@ -76,20 +159,18 @@ internal class SystemAudioSync(
     private val observed = AtomicReference<ContentResolver>()
     private val observer = object : ContentObserver(null) {
         override fun onChange(selfChange: Boolean) {
-            runCatching { scheduleAsyncSync(forceReport = true) }
+            runCatching { scheduleAsyncSync(forceReport = true) }.getOrDefault(Unit)
         }
     }
 
     fun start(blocked: Boolean) {
-        this.blocked = blocked
-        // AMS が利用可能になるまで、ヒットがあってもプロバイダーには触れない。
-        schedule(25_000L, settingsRefresh::refresh)
+        queue.start(blocked)
         if (!blocked) schedule(SystemServerCrashGuard.HEALTHY_DELAY_MS) {
             SystemServerCrashGuard.markHealthy()
         }
     }
 
-    private fun schedule(delayMs: Long, action: () -> Unit) = try {
+    private fun schedule(delayMs: Long, action: () -> Unit): Future<*>? = try {
         scheduler.schedule({
             if (!retired) runCatching(action).onFailure { hookWarning("system_task", it) }
         }, delayMs, TimeUnit.MILLISECONDS)
@@ -98,32 +179,9 @@ internal class SystemAudioSync(
         null
     }
 
-    private fun startReporting() {
-        if (blocked || retired) return
-        scheduler.scheduleWithFixedDelay({
-            if (!retired && reportRequested.getAndSet(0L) != 0L && !sync(readSettings = false)) {
-                reportRequested.set(1L)
-            }
-        }, 5L, 5L, TimeUnit.SECONDS)
-    }
-
-    fun scheduleAsyncSync(forceReport: Boolean) {
-        if (retired) return
-        if (!forceReport) {
-            // 音声スレッドでは実行キューのロックも取得せず、要求だけを残す。
-            reportRequested.set(1L)
-            return
-        }
-        // 設定変更通知は報告の間隔を待たずに反映する。
-        if (refreshQueued.compareAndSet(false, true)) schedule(0L) {
-            refreshQueued.set(false)
-            settingsRefresh.refresh()
-        }
-    }
+    fun scheduleAsyncSync(forceReport: Boolean) = queue.scheduleAsyncSync(forceReport)
 
     private fun sync(readSettings: Boolean): Boolean = runCatching {
-        // 設定取得時にも最新の累計を送るため、直前までの報告要求をまとめて消費する。
-        if (readSettings) reportRequested.set(0L)
         val task = providerWorker.submit<Boolean> { asSystem { exchange(readSettings) } }
         try {
             task.get(1_500L, TimeUnit.MILLISECONDS)
@@ -192,9 +250,9 @@ internal class SystemAudioSync(
     }
 
     fun retire() {
-        retired = true
-        runCatching { scheduler.shutdownNow() }
-        runCatching { providerWorker.shutdownNow() }
+        queue.retire()
+        runCatching { scheduler.shutdownNow() }.getOrNull()
+        runCatching { providerWorker.shutdownNow() }.getOrNull()
         runCatching { asSystem { unregister() } }.onFailure { hookWarning("system_unregister", it) }
     }
 }
