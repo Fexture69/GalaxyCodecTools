@@ -26,9 +26,11 @@ internal object CallAudioPolicy {
     const val DEVICE_TYPE_SPEAKER = 2
     const val DEVICE_TYPE_WIRED_HEADSET = 3
     const val DEVICE_TYPE_BLUETOOTH_SCO = 7
+    const val DEVICE_TYPE_BLUETOOTH_A2DP = 8
     const val DEVICE_TYPE_USB_DEVICE = 11
     const val DEVICE_TYPE_USB_ACCESSORY = 12
     const val DEVICE_TYPE_USB_HEADSET = 22
+    const val DEVICE_TYPE_BLE_HEADSET = 26
 
     // 接続機器の検索には公開デバイス種別とは別の内部値を使う。
     const val INTERNAL_OUT_BLUETOOTH_A2DP = 0x80
@@ -50,49 +52,80 @@ internal object CallAudioPolicy {
         DEVICE_TYPE_USB_DEVICE, DEVICE_TYPE_USB_ACCESSORY)
     private val nonBluetoothRoutes = wiredOrUsbRoutes + setOf(DEVICE_TYPE_SPEAKER, DEVICE_TYPE_EARPIECE)
 
-    fun shouldBlockVoipSco(enabled: Boolean, audioMode: Int): Boolean =
-        shouldBlockBluetoothSco(enabled, false, audioMode)
+    fun isAppUid(uid: Int): Boolean = uid >= 0 && uid !in systemCallUids
+
+    fun isAppCommunication(
+        enabled: Boolean, audioMode: Int, modeOwnerUid: Int, telecomVoipCall: Boolean = false,
+    ): Boolean = enabled && audioMode == MODE_IN_COMMUNICATION && (modeOwnerUid != UID_SYSTEM || telecomVoipCall)
+
+    fun shouldBlockVoipSco(enabled: Boolean, audioMode: Int, telecomVoipCall: Boolean = false): Boolean =
+        shouldBlockBluetoothSco(enabled, false, audioMode, telecomVoipCall = telecomVoipCall)
 
     fun shouldBlockBluetoothSco(
         keepHighQualityInVoip: Boolean, disableBluetoothMic: Boolean, audioMode: Int,
         modeOwnerUid: Int = -1, callerUid: Int = -1,
+        pendingAppCommunication: Boolean = false, telecomVoipCall: Boolean = false,
     ): Boolean {
-        if (callerUid in systemCallUids) return false
-        return when (audioMode) {
-            MODE_IN_COMMUNICATION -> modeOwnerUid != UID_SYSTEM && (keepHighQualityInVoip || disableBluetoothMic)
-            MODE_NORMAL -> disableBluetoothMic
-            else -> false
+        val enabled = keepHighQualityInVoip || disableBluetoothMic
+        if (callerUid in systemCallUids) {
+            return callerUid == UID_SYSTEM && modeOwnerUid == UID_SYSTEM &&
+                isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall)
         }
+        if (callerUid < -1) return false
+        // 通常録音のマイク設定は従来どおり適用し、通話開始前の追加判定には呼び出し元を必須とする。
+        if (audioMode == MODE_NORMAL) return disableBluetoothMic ||
+            (keepHighQualityInVoip && pendingAppCommunication && callerUid >= 0)
+        return isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall)
     }
-
-    private fun isAppCommunication(enabled: Boolean, audioMode: Int, modeOwnerUid: Int): Boolean =
-        enabled && audioMode == MODE_IN_COMMUNICATION && modeOwnerUid != UID_SYSTEM
 
     fun shouldUseA2dpDefaultCommunicationDevice(
         enabled: Boolean, audioMode: Int, modeOwnerUid: Int, stockDevicePresent: Boolean,
-        hasWiredOrUsbOutput: Boolean = false,
-    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid) && !stockDevicePresent && !hasWiredOrUsbOutput
+        hasWiredOrUsbOutput: Boolean = false, telecomVoipCall: Boolean = false,
+    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall) &&
+        !stockDevicePresent && !hasWiredOrUsbOutput
 
     fun shouldRedirectScoCommunicationDevice(
         enabled: Boolean, audioMode: Int, modeOwnerUid: Int, stockDeviceType: Int?, scoRequested: Boolean,
-    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid) &&
+        telecomVoipCall: Boolean = false,
+    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall) &&
         (stockDeviceType == DEVICE_TYPE_BLUETOOTH_SCO || (stockDeviceType == null && scoRequested))
+
+    fun shouldRedirectScoClientRoute(
+        enabled: Boolean, audioMode: Int, modeOwnerUid: Int, callerUid: Int, requestedDeviceType: Int?,
+        pendingAppCommunication: Boolean = false, telecomVoipCall: Boolean = false,
+    ): Boolean {
+        if (!enabled || callerUid < 0 || requestedDeviceType != DEVICE_TYPE_BLUETOOTH_SCO) return false
+        if (callerUid in systemCallUids) {
+            return callerUid == UID_SYSTEM && telecomVoipCall && audioMode == MODE_IN_COMMUNICATION
+        }
+        return isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall) ||
+            (audioMode == MODE_NORMAL && pendingAppCommunication)
+    }
+
+    fun shouldExposeBluetoothForActiveA2dpCommunication(
+        enabled: Boolean, audioMode: Int, modeOwnerUid: Int, activeDeviceType: Int?, reportedDeviceType: Int?,
+        telecomVoipCall: Boolean = false,
+    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall) &&
+        activeDeviceType == DEVICE_TYPE_BLUETOOTH_A2DP && reportedDeviceType != DEVICE_TYPE_BLUETOOTH_SCO &&
+        reportedDeviceType != DEVICE_TYPE_BLE_HEADSET
 
     fun shouldForceBuiltinMicForVoip(
         enabled: Boolean, audioMode: Int, modeOwnerUid: Int, preferredCommDeviceType: Int?, hasConnectedBtOutput: Boolean,
-    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid) &&
+        telecomVoipCall: Boolean = false,
+    ): Boolean = isAppCommunication(enabled, audioMode, modeOwnerUid, telecomVoipCall) &&
         hasConnectedBtOutput && preferredCommDeviceType !in nonBluetoothRoutes
 
     fun builtinMicScope(
         keepHighQualityInVoip: Boolean, disableBluetoothMic: Boolean, audioMode: Int, modeOwnerUid: Int,
         preferredCommDeviceType: Int?, hasConnectedBtOutput: Boolean, hasWiredOrUsbMic: Boolean,
+        telecomVoipCall: Boolean = false,
     ): BuiltinMicScope = when {
-        audioMode in callModes || (audioMode == MODE_IN_COMMUNICATION && modeOwnerUid == UID_SYSTEM) ->
-            BuiltinMicScope.NONE
+        audioMode in callModes -> BuiltinMicScope.NONE
+        audioMode == MODE_IN_COMMUNICATION && modeOwnerUid == UID_SYSTEM && !telecomVoipCall -> BuiltinMicScope.NONE
         hasWiredOrUsbMic || preferredCommDeviceType in wiredOrUsbRoutes -> BuiltinMicScope.NONE
         disableBluetoothMic && hasConnectedBtOutput -> BuiltinMicScope.ALL_RECORDING
         shouldForceBuiltinMicForVoip(keepHighQualityInVoip, audioMode, modeOwnerUid, preferredCommDeviceType,
-            hasConnectedBtOutput) -> BuiltinMicScope.VOIP_ONLY
+            hasConnectedBtOutput, telecomVoipCall) -> BuiltinMicScope.VOIP_ONLY
         else -> BuiltinMicScope.NONE
     }
 }

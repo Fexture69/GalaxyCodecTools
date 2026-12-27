@@ -12,6 +12,8 @@ import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.ParameterizedType
+import java.util.WeakHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
 
@@ -19,6 +21,9 @@ private const val BROKER = "com.android.server.audio.AudioDeviceBroker"
 private const val INVENTORY = "com.android.server.audio.AudioDeviceInventory"
 private const val BT_HELPER = "com.android.server.audio.BtHelper"
 private const val ATTRIBUTES = "android.media.AudioDeviceAttributes"
+private const val DEVICE_INFO = "android.media.AudioDeviceInfo"
+private const val ATTRIBUTION = "android.content.AttributionSource"
+private const val BINDER = "android.os.IBinder"
 private const val SEND_ID = "system.AudioDeviceBroker.sendIILMsg"
 private const val CONFIG_ID = "system.AudioDeviceInventory.onBluetoothDeviceConfigChange"
 private const val MUTE_ID = "system.AudioDeviceBroker.messageMutesMusic"
@@ -59,10 +64,31 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
     fun checkMessagesMuteMusic(): Method? = brokerMethod("checkMessagesMuteMusic", Void.TYPE, Integer.TYPE)
 
     fun startBluetoothSco(): Method? = runCatching {
-        val attribution = loader.loadClass("android.content.AttributionSource")
+        val attribution = loader.loadClass(ATTRIBUTION)
         methods(BT_HELPER, "startBluetoothSco", java.lang.Boolean.TYPE).singleOrNull {
             it.parameterTypes.contentEquals(arrayOf(String::class.java, attribution))
         }
+    }.getOrNull()
+
+    fun setCommunicationRouteForClient(): Method? = runCatching {
+        val binder = loader.loadClass(BINDER)
+        val attribution = runCatching { loader.loadClass(ATTRIBUTION) }.getOrNull()
+        val attributes = loader.loadClass(ATTRIBUTES)
+        methods(BROKER, "setCommunicationRouteForClient", Void.TYPE).singleOrNull {
+            val types = it.parameterTypes
+            types.size >= 4 && types[0] == binder && (types[1] == Integer.TYPE || types[1] == attribution) &&
+                types[2] == attributes
+        }
+    }.getOrNull()
+
+    fun onSetCommunicationDeviceForClient(): Method? = runCatching {
+        methods(BROKER, "onSetCommunicationDeviceForClient", Void.TYPE).singleOrNull {
+            it.parameterTypes.singleOrNull()?.name?.contains("CommunicationDeviceInfo") == true
+        }
+    }.getOrNull()
+
+    fun getCommunicationDeviceInt(): Method? = runCatching {
+        brokerMethod("getCommunicationDeviceInt", loader.loadClass(DEVICE_INFO))
     }.getOrNull()
 
     fun defaultCommunicationDevice(): Method? = runCatching {
@@ -152,12 +178,110 @@ private fun Class<*>.instanceField(name: String) = getDeclaredField(name).apply 
     isAccessible = true
 }
 
+private fun Class<*>.instanceGetter(name: String, result: Class<*>) = getMethod(name).apply {
+    check(!Modifier.isStatic(modifiers) && returnType == result)
+    isAccessible = true
+}
+
+/** 純正のクライアントと同じトークンで、最後に差し替えた出力だけを記録する。 */
+internal class RedirectedScoTracker {
+    private val lock = Any()
+    private val redirectedScoClients = WeakHashMap<Any, Any>()
+
+    fun update(token: Any?, target: Any?) {
+        if (token == null) return
+        synchronized(lock) {
+            if (target == null) redirectedScoClients.remove(token) else redirectedScoClients[token] = target
+        }
+    }
+
+    fun target(token: Any): Any? = synchronized(lock) { redirectedScoClients[token] }
+
+    fun clear() = synchronized(lock) { redirectedScoClients.clear() }
+}
+
 /** 必要なメンバーを登録時に解決し、機種差で使えない経路だけを除外する。 */
 internal class CallAudioRoutes(private val loader: ClassLoader) {
     private val broker = loader.loadClass(BROKER)
     private val owner = broker.instanceField("mAudioModeOwner")
     private val mode = owner.type.instanceField("mMode")
     private val uid = owner.type.instanceField("mUid")
+
+    private class ModeRequests(broker: Class<*>, loader: ClassLoader) {
+        private val service = broker.instanceField("mAudioService")
+        private val handlers = service.type.instanceField("mSetModeDeathHandlers")
+        private val handler = runCatching {
+            loader.loadClass("com.android.server.audio.AudioService\$SetModeDeathHandler")
+        }.getOrElse {
+            // 内部クラス名が変わった端末では、リストの型情報が残っている場合だけ利用する。
+            (handlers.genericType as ParameterizedType).actualTypeArguments.single() as Class<*>
+        }
+        private val mode = handler.instanceField("mMode").also { check(it.type == Integer.TYPE) }
+        private val uid = handler.instanceField("mUid").also { check(it.type == Integer.TYPE) }
+
+        fun hasAppCommunication(broker: Any, callerUid: Int? = null): Boolean = runCatching {
+            // mDeviceStateLock の保持中に mSetModeLock を取ると純正のロック順が逆転する。
+            // インデックスで走査し、並行更新で読み取れなかった場合は純正の経路に任せる。
+            val requests = handlers.get(service.get(broker)) as? List<*> ?: return@runCatching false
+            for (index in 0 until requests.size) {
+                val request = requests[index] ?: continue
+                if (mode.getInt(request) != CallAudioPolicy.MODE_IN_COMMUNICATION) continue
+                val requestUid = uid.getInt(request)
+                if (CallAudioPolicy.isAppUid(requestUid) && (callerUid == null || requestUid == callerUid))
+                    return@runCatching true
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    private class TelecomCalls(broker: Class<*>, loader: ClassLoader) {
+        private val context = broker.instanceField("mContext")
+        private val getService = context.type.getMethod("getSystemService", Class::class.java).apply {
+            check(!Modifier.isStatic(modifiers))
+            isAccessible = true
+        }
+        private val telecom = loader.loadClass("android.telecom.TelecomManager")
+        private val managed = telecom.instanceGetter("isInManagedCall", java.lang.Boolean.TYPE)
+        private val inCall = telecom.instanceGetter("isInCall", java.lang.Boolean.TYPE)
+        private val binder = loader.loadClass("android.os.Binder")
+        private val clearIdentity = binder.getMethod("clearCallingIdentity").apply {
+            check(Modifier.isStatic(modifiers) && returnType == java.lang.Long.TYPE)
+            isAccessible = true
+        }
+        private val restoreIdentity = binder.getMethod("restoreCallingIdentity", java.lang.Long.TYPE).apply {
+            check(Modifier.isStatic(modifiers) && returnType == Void.TYPE)
+            isAccessible = true
+        }
+
+        fun isVoipCall(broker: Any, requests: ModeRequests?): Boolean = runCatching {
+            val token = clearIdentity.invoke(null) as Long
+            try {
+                val manager = getService.invoke(context.get(broker), telecom) ?: return@runCatching false
+                // キャリア通話がないと確認できるまで、アプリの要求が残っていても介入しない。
+                if (managed.invoke(manager) != false) return@runCatching false
+                (inCall.invoke(manager) as Boolean) || requests?.hasAppCommunication(broker) == true
+            } finally {
+                restoreIdentity.invoke(null, token)
+            }
+        }.getOrDefault(false)
+    }
+
+    private val modeRequests = runCatching { ModeRequests(broker, loader) }.getOrNull()
+    private val telecomCalls = runCatching { TelecomCalls(broker, loader) }.getOrNull()
+
+    private fun pendingAppCommunication(broker: Any, callerUid: Int): Boolean =
+        CallAudioPolicy.isAppUid(callerUid) && modeRequests?.hasAppCommunication(broker, callerUid) == true
+
+    private fun telecomVoipCall(broker: Any): Boolean = telecomCalls?.isVoipCall(broker, modeRequests) == true
+
+    private inline fun <T> withAudioMode(broker: Any, decide: (Int, Int, Boolean) -> T): T {
+        val current = owner.get(broker)
+        val audioMode = mode.getInt(current)
+        val ownerUid = uid.getInt(current)
+        val telecomVoip = audioMode == CallAudioPolicy.MODE_IN_COMMUNICATION &&
+            ownerUid == CallAudioPolicy.UID_SYSTEM && telecomVoipCall(broker)
+        return decide(audioMode, ownerUid, telecomVoip)
+    }
 
     private class Outputs(broker: Class<*>) {
         private val inventory = broker.instanceField("mDeviceInventory")
@@ -174,17 +298,19 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
 
     fun scoBlocker(): (Any, Boolean, Boolean, Any?) -> Boolean {
         val deviceBroker = loader.loadClass(BT_HELPER).instanceField("mDeviceBroker")
-        val getUid = loader.loadClass("android.content.AttributionSource").getMethod("getUid").apply {
-            check(!Modifier.isStatic(modifiers) && returnType == Integer.TYPE)
-            isAccessible = true
-        }
+        val getUid = loader.loadClass(ATTRIBUTION).instanceGetter("getUid", Integer.TYPE)
         return block@{ helper, keep, disableMic, attribution ->
             if ((!keep && !disableMic) || attribution == null) return@block false
             // 呼び出し元を確認できないときは、電話サービスの SCO 要求を妨げない。
             val callerUid = runCatching { getUid.invoke(attribution) as Int }.getOrNull() ?: return@block false
             if (callerUid < 0) return@block false
-            val current = owner.get(deviceBroker.get(helper))
-            CallAudioPolicy.shouldBlockBluetoothSco(keep, disableMic, mode.getInt(current), uid.getInt(current), callerUid)
+            val broker = deviceBroker.get(helper) ?: return@block false
+            withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                CallAudioPolicy.shouldBlockBluetoothSco(keep, disableMic, audioMode, ownerUid, callerUid,
+                    pendingAppCommunication = audioMode == CallAudioPolicy.MODE_NORMAL &&
+                        pendingAppCommunication(broker, callerUid),
+                    telecomVoipCall = telecomVoip)
+            }
         }
     }
 
@@ -206,11 +332,13 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         val output = connectedOutput()
         return route@{ broker, enabled ->
             if (!enabled) return@route null
-            val current = owner.get(broker)
-            if (!CallAudioPolicy.shouldUseA2dpDefaultCommunicationDevice(enabled, mode.getInt(current),
-                    uid.getInt(current), stockDevicePresent = false,
-                    hasWiredOrUsbOutput = devices.connected(broker, CallAudioPolicy.wiredOrUsbOutputs) != null))
-                return@route null
+            val useDefault = withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                CallAudioPolicy.shouldUseA2dpDefaultCommunicationDevice(enabled, audioMode, ownerUid,
+                    stockDevicePresent = false,
+                    hasWiredOrUsbOutput = devices.connected(broker, CallAudioPolicy.wiredOrUsbOutputs) != null,
+                    telecomVoipCall = telecomVoip)
+            }
+            if (!useDefault) return@route null
             output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
         }
     }
@@ -226,14 +354,134 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         }.getOrNull()
         return route@{ broker, enabled, stock ->
             if (!enabled) return@route null
-            val current = owner.get(broker)
             // 純正が機器を選んでいる場合はその種別を優先し、未選択のときだけ要求を調べる。
             val stockType = stock?.let { getType.invoke(it) as Int }
             val scoRequested = stock == null &&
                 requested?.invoke(broker, CallAudioPolicy.DEVICE_TYPE_BLUETOOTH_SCO) == true
-            if (!CallAudioPolicy.shouldRedirectScoCommunicationDevice(enabled, mode.getInt(current),
-                    uid.getInt(current), stockType, scoRequested)) return@route null
+            val redirect = withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                CallAudioPolicy.shouldRedirectScoCommunicationDevice(enabled, audioMode, ownerUid, stockType,
+                    scoRequested, telecomVoipCall = telecomVoip)
+            }
+            if (!redirect) return@route null
             output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
+        }
+    }
+
+    fun scoClientRouteRedirector(): (Any, Boolean, Any?, Any?) -> Any? {
+        val output = connectedOutput()
+        val getUid = runCatching { loader.loadClass(ATTRIBUTION).instanceGetter("getUid", Integer.TYPE) }.getOrNull()
+        val getType = loader.loadClass(ATTRIBUTES).instanceGetter("getType", Integer.TYPE)
+        return route@{ broker, enabled, caller, requested ->
+            if (!enabled || requested == null) return@route null
+            val callerUid = when (caller) {
+                is Int -> caller
+                null -> return@route null
+                else -> runCatching { getUid?.invoke(caller) as? Int }.getOrNull() ?: return@route null
+            }
+            if (callerUid < 0) return@route null
+            val requestedType = getType.invoke(requested) as Int
+            if (requestedType != CallAudioPolicy.DEVICE_TYPE_BLUETOOTH_SCO) return@route null
+            val redirect = withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                CallAudioPolicy.shouldRedirectScoClientRoute(enabled, audioMode, ownerUid, callerUid, requestedType,
+                    pendingAppCommunication = audioMode == CallAudioPolicy.MODE_NORMAL &&
+                        pendingAppCommunication(broker, callerUid),
+                    telecomVoipCall = telecomVoip)
+            }
+            if (!redirect) return@route null
+            output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
+        }
+    }
+
+    // 通常クラスではフィールドの列挙順は保証されない。同じ型が複数あれば名前か既知の引数順で特定する。
+    private fun legacyDeviceInfoFields(infoType: Class<*>, attributes: Class<*>): List<Field>? {
+        val fields = infoType.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+        val known = listOf("mCb", "mUid", "mDevice", "mOn", "mScoAudioMode", "mEventSource", "mIsPrivileged")
+            .mapNotNull { name -> fields.find { it.name == name } }
+        return infoType.declaredConstructors.mapNotNull { constructor ->
+            val types = constructor.parameterTypes
+            if (constructor.isSynthetic || types.size != fields.size || types.count { it == attributes } != 1)
+                return@mapNotNull null
+            val ordered = known.takeIf { it.map { field -> field.type } == types.toList() }
+            val resolved = constructor.parameters.mapIndexed { index, parameter ->
+                val candidates = fields.filter { it.type == parameter.type }
+                val name = parameter.name
+                val memberName = "m" + name.replaceFirstChar { it.uppercaseChar() }
+                candidates.singleOrNull() ?: candidates.singleOrNull {
+                    parameter.isNamePresent && (it.name == name || it.name == memberName)
+                } ?: ordered?.get(index) ?: return@mapNotNull null
+            }
+            resolved.takeIf { it.distinct().size == fields.size }
+        }.singleOrNull()?.onEach { it.isAccessible = true }
+    }
+
+    fun communicationDeviceInfoCloner(infoType: Class<*>): ((Any, Any) -> Any?)? = runCatching {
+        val attributes = loader.loadClass(ATTRIBUTES)
+        // Android 17 のレコードは構成要素の順で正規コンストラクタに渡し、元のフィールドには書き込まない。
+        val fields = if (infoType.isRecord) {
+            requireNotNull(infoType.recordComponents).map { component ->
+                infoType.instanceField(component.name).also { check(it.type == component.type) }
+            }
+        } else legacyDeviceInfoFields(infoType, attributes) ?: return@runCatching null
+        val deviceIndex = fields.indices.singleOrNull { fields[it].type == attributes } ?: return@runCatching null
+        val constructor = infoType.getDeclaredConstructor(*fields.map { it.type }.toTypedArray())
+            .apply { isAccessible = true }
+        val clone: (Any, Any) -> Any? = { info, target ->
+            runCatching {
+                val args = Array<Any?>(fields.size) { if (it == deviceIndex) target else fields[it].get(info) }
+                constructor.newInstance(*args)
+            }.onFailure { hookWarning("system.voipClone", it) }.getOrNull()
+        }
+        clone
+    }.onFailure { hookWarning("system.voipClone", it) }.getOrNull()
+
+    fun scoStopRequest(infoType: Class<*>, tracker: RedirectedScoTracker): ((Any) -> Any?)? {
+        val clone = communicationDeviceInfoCloner(infoType) ?: return null
+        val token = infoType.instanceField("mCb")
+        val on = infoType.instanceField("mOn")
+        val device = infoType.instanceField("mDevice")
+        check(token.type == loader.loadClass(BINDER) && on.type == java.lang.Boolean.TYPE &&
+            device.type == loader.loadClass(ATTRIBUTES))
+        val getType = device.type.instanceGetter("getType", Integer.TYPE)
+        return stop@{ info ->
+            if (on.getBoolean(info)) return@stop null
+            val callback = token.get(info) ?: return@stop null
+            val requested = device.get(info) ?: return@stop null
+            if (getType.invoke(requested) != CallAudioPolicy.DEVICE_TYPE_BLUETOOTH_SCO) return@stop null
+            // 純正が機器の一致を確認し、実際に経路を解除するまで記録を残す。
+            val target = tracker.target(callback) ?: return@stop null
+            clone(info, target)
+        }
+    }
+
+    fun activeA2dpCommunicationDevice(): (Any, Boolean, Any?) -> Any? {
+        val info = loader.loadClass(DEVICE_INFO)
+        val active = broker.instanceField("mActiveCommunicationDevice").also { check(it.type == info) }
+        val getType = info.instanceGetter("getType", Integer.TYPE)
+        val getAddress = info.instanceGetter("getAddress", String::class.java)
+        val available = broker.getDeclaredMethod("getAvailableCommunicationDevices").apply {
+            check(Modifier.isStatic(modifiers) && List::class.java.isAssignableFrom(returnType))
+            isAccessible = true
+        }
+        return route@{ broker, enabled, stock ->
+            if (!enabled) return@route null
+            val device = active.get(broker) ?: return@route null
+            val exposeBluetooth = withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                CallAudioPolicy.shouldExposeBluetoothForActiveA2dpCommunication(enabled, audioMode, ownerUid,
+                    getType.invoke(device) as Int, stock?.let { getType.invoke(it) as Int }, telecomVoipCall = telecomVoip)
+            }
+            if (!exposeBluetooth) return@route null
+            val address = getAddress.invoke(device) as? String
+            val devices = available.invoke(null) as? List<*> ?: return@route null
+            fun preferred(type: Int): Any? {
+                var first: Any? = null
+                for (candidate in devices) {
+                    if (!info.isInstance(candidate) || getType.invoke(candidate) != type) continue
+                    if (!address.isNullOrEmpty() && getAddress.invoke(candidate) == address) return candidate
+                    if (first == null) first = candidate
+                }
+                return first
+            }
+            preferred(CallAudioPolicy.DEVICE_TYPE_BLUETOOTH_SCO) ?: preferred(CallAudioPolicy.DEVICE_TYPE_BLE_HEADSET)
         }
     }
 
@@ -243,14 +491,14 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         val getType = preferred.type.getMethod("getType").apply { isAccessible = true }
         return route@{ broker, keep, disableMic ->
             if (!keep && !disableMic) return@route BuiltinMicScope.NONE
-            val current = owner.get(broker)
-            val audioMode = mode.getInt(current)
-            if (audioMode == CallAudioPolicy.MODE_IN_CALL ||
-                (!disableMic && audioMode != CallAudioPolicy.MODE_IN_COMMUNICATION)) return@route BuiltinMicScope.NONE
-            val preferredType = preferred.get(broker)?.let { getType.invoke(it) as Int }
-            CallAudioPolicy.builtinMicScope(keep, disableMic, audioMode, uid.getInt(current), preferredType,
-                devices.connected(broker, CallAudioPolicy.bluetoothOutputs) != null,
-                devices.connected(broker, CallAudioPolicy.wiredOrUsbInputs) != null)
+            withAudioMode(broker) { audioMode, ownerUid, telecomVoip ->
+                if (audioMode == CallAudioPolicy.MODE_IN_CALL ||
+                    (!disableMic && audioMode != CallAudioPolicy.MODE_IN_COMMUNICATION)) return@route BuiltinMicScope.NONE
+                val preferredType = preferred.get(broker)?.let { getType.invoke(it) as Int }
+                CallAudioPolicy.builtinMicScope(keep, disableMic, audioMode, ownerUid, preferredType,
+                    devices.connected(broker, CallAudioPolicy.bluetoothOutputs) != null,
+                    devices.connected(broker, CallAudioPolicy.wiredOrUsbInputs) != null, telecomVoipCall = telecomVoip)
+            }
         }
     }
 }
@@ -348,6 +596,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val voipScoBlockedHits = AtomicLong()
     private val voipA2dpRoutedHits = AtomicLong()
     private val voipMicForcedHits = AtomicLong()
+    private val redirectedSco = RedirectedScoTracker()
     val ids = CopyOnWriteArraySet<String>()
     private val configChangeGuard = ConfigChangeGuard()
     private val pendingUnmuteDeadline = ThreadLocal<Long>()
@@ -358,9 +607,10 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
 
     init {
         reloadGate.addRetireAction {
-            runCatching { micPreference?.update { BuiltinMicScope.NONE } }
+            redirectedSco.clear()
+            runCatching<Unit> { micPreference?.update { BuiltinMicScope.NONE } }.getOrDefault(Unit)
             lastBroker.clear()
-            runCatching { sync.retire() }
+            runCatching { sync.retire() }.getOrDefault(Unit)
         }
     }
 
@@ -447,6 +697,46 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                 }
             }.onFailure { hookWarning("system.voipSco", it) }
         }
+        symbols.setCommunicationRouteForClient()?.let { method ->
+            runCatching {
+                val redirect = routes.scoClientRouteRedirector()
+                register("system.AudioDeviceBroker.setCommunicationRouteForClient", method) { chain ->
+                    if (retired || !settings.routingEnabled) return@register chain.proceed()
+                    // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
+                    val args = chain.args
+                    val target = runCatching {
+                        redirect(requireNotNull(chain.thisObject), true, args[1], args[2])
+                    }.onFailure { hookWarning("system.voipClient", it) }.getOrNull()
+                    redirectedSco.update(args[0], target)
+                    if (target == null) return@register chain.proceed()
+                    recordVoipHit(voipA2dpRoutedHits)
+                    chain.proceed(args.toTypedArray().apply { this[2] = target })
+                }
+            }.onFailure { hookWarning("system.voipClient", it) }
+        }
+        symbols.onSetCommunicationDeviceForClient()?.let { method ->
+            runCatching {
+                val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching
+                register("system.AudioDeviceBroker.onSetCommunicationDeviceForClient", method) { chain ->
+                    if (retired || !settings.routingEnabled) return@register chain.proceed()
+                    val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
+                        .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
+                    if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))
+                }
+            }.onFailure { hookWarning("system.voipStop", it) }
+        }
+        symbols.getCommunicationDeviceInt()?.let { method ->
+            runCatching {
+                val activeA2dp = routes.activeA2dpCommunicationDevice()
+                register("system.AudioDeviceBroker.getCommunicationDeviceInt", method) { chain ->
+                    val stock = chain.proceed()
+                    if (retired || !settings.routingEnabled) return@register stock
+                    // A2DP は有効な通信機器に含まれないため、実際の出力に対応する Bluetooth 機器を通知する。
+                    runCatching { activeA2dp(requireNotNull(chain.thisObject), true, stock) }
+                        .onFailure { hookWarning("system.voipActive", it) }.getOrNull() ?: stock
+                }
+            }.onFailure { hookWarning("system.voipActive", it) }
+        }
         symbols.preferredCommunicationDevice()?.let { method ->
             runCatching {
                 val route = routes.scoCommunicationFallback()
@@ -484,7 +774,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                 runCatching {
                     rememberBroker(chain.thisObject)
                     updateMicPreference(updated)
-                }
+                }.getOrDefault(Unit)
                 null
             }
         }
@@ -494,11 +784,13 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             val outerBroker = symbols.outerBrokerField(method)
             register("system.AudioDeviceBroker.BrokerHandler.handleMessage", method) { chain ->
                 val what = (chain.args.firstOrNull() as? Message)?.what
-                if (!retired && outerBroker != null) runCatching { rememberBroker(outerBroker.get(chain.thisObject)) }
+                if (!retired && outerBroker != null) {
+                    runCatching { rememberBroker(outerBroker.get(chain.thisObject)) }.getOrDefault(Unit)
+                }
                 val result = chain.proceed()
                 if (!retired && what != null && what in messages) runCatching {
                     updateMicPreference(forceReapply = what == restoreDevices)
-                }
+                }.getOrDefault(Unit)
                 result
             }
         }
@@ -514,7 +806,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         if (!retired && settings.routingEnabled && broker != null) {
             val queued = runCatching {
                 val handler = broker.javaClass.instanceField("mBrokerHandler").get(broker) as Handler
-                handler.post { if (!retired) runCatching { updateMicPreference() } }
+                handler.post { if (!retired) runCatching { updateMicPreference() }.getOrDefault(Unit) }
             }.getOrDefault(false)
             if (queued) return
         }
@@ -538,7 +830,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         runCatching {
             counter.incrementAndGet()
             sync.scheduleAsyncSync(forceReport = false)
-        }
+        }.getOrDefault(Unit)
     }
 
     private fun register(id: String, method: Method, intercept: (Chain) -> Any?): Boolean = runCatching {
