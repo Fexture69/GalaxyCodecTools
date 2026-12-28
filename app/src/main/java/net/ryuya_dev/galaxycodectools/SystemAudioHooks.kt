@@ -42,11 +42,17 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
         }
     }.getOrDefault(emptyList())
 
+    // R8 が内部クラス情報を削除しても、バイナリ名には外側のクラスとの区切りが残る。
+    private fun isBtDeviceInfo(type: Class<*>): Boolean {
+        val name = type.name
+        return name.endsWith("\$BtDeviceInfo") || name.endsWith(".BtDeviceInfo") || name == "BtDeviceInfo"
+    }
+
     fun configChanges(): List<Pair<Method, Field>> =
         methods(INVENTORY, "onBluetoothDeviceConfigChange", Integer.TYPE).mapNotNull { method ->
             runCatching {
                 val type = method.parameterTypes.firstOrNull() ?: return@mapNotNull null
-                if ("BtDeviceInfo" !in type.name) return@mapNotNull null
+                if (!isBtDeviceInfo(type)) return@mapNotNull null
                 val field = type.getDeclaredField("mProfile")
                 if (field.type != Integer.TYPE || Modifier.isStatic(field.modifiers)) return@mapNotNull null
                 field.isAccessible = true
@@ -67,17 +73,17 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
 
     fun btHelperOffloadCodec(): BtHelperOffloadCodec? = runCatching { BtHelperOffloadCodec(loader) }.getOrNull()
 
-    fun a2dpRecovery(): A2dpRecovery? = runCatching {
+    fun a2dpRecovery(btCodecHelper: BtHelperOffloadCodec? = btHelperOffloadCodec()): A2dpRecovery? = runCatching {
         val available = methods(INVENTORY, "makeA2dpDeviceAvailable", Void.TYPE).filter {
             val types = it.parameterTypes
-            types.size >= 2 && types.first().simpleName == "BtDeviceInfo" && types.last() == Integer.TYPE
+            types.size >= 2 && isBtDeviceInfo(types.first()) && types.last() == Integer.TYPE
         }.sortedWith(compareBy({ it.parameterCount }, { it.parameterTypes.joinToString { type -> type.name } }))
         if (available.isEmpty()) return null
         val scheduled = brokerMethod("hasScheduledA2dpConnection", java.lang.Boolean.TYPE,
             BluetoothDevice::class.java, Integer.TYPE) ?: return null
         available.forEach { it.isAccessible = true }
         scheduled.isAccessible = true
-        A2dpRecovery(available, scheduled, loader.loadClass(BT_HELPER))
+        A2dpRecovery(available, scheduled, loader.loadClass(BT_HELPER), btCodecHelper)
     }.getOrNull()
 
     fun sendMessage(): Method? {
@@ -212,6 +218,7 @@ internal class A2dpRecovery(
     val availableMethods: List<Method>,
     private val hasScheduled: Method,
     helper: Class<*>,
+    private val btCodecHelper: BtHelperOffloadCodec? = null,
 ) {
     private val inventory = availableMethods.first().declaringClass
     private val infoType = availableMethods.map { it.parameterTypes.first() }.distinct().single()
@@ -246,12 +253,18 @@ internal class A2dpRecovery(
         val codec = if (failedMethod == null) args.getOrNull(1) as? Int ?: 0 else args.last() as Int
         val trigger = if (failedMethod == null) A2dpRecoveryPolicy.Trigger.CONFIG_CHANGE
             else A2dpRecoveryPolicy.Trigger.AVAILABILITY
-        synchronized(devicesLock.get(owner) ?: return false) {
-            val devices = connectedDevices.get(owner) as? Map<*, *> ?: return false
-            val broker = brokerField.get(owner) ?: return false
+        val lock = devicesLock.get(owner) ?: return false
+        val devices = connectedDevices.get(owner) as? Map<*, *> ?: return false
+        // 登録済みなら問い合わせず、Bluetooth サービスへの照会後にもロック内で登録状態を確認する。
+        if (synchronized(lock) { devices[key] != null }) return false
+        val broker = brokerField.get(owner) ?: return false
+        val helper = helperField.get(broker) ?: return false
+        val initialOffloadFormat = runCatching { btCodecHelper?.resolveOffloadFormat(helper, device) }.getOrNull()
+        synchronized(lock) {
             val resolved = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state,
                 connected = devices[key] != null, hasScheduled = hasScheduled.invoke(broker, device, profile) as Boolean,
-                codec = codec, offloadEnabled = offloadField.getInt(helperField.get(broker))) ?: return false
+                codec = codec, offloadEnabled = offloadField.getInt(helper),
+                initialOffloadFormat = initialOffloadFormat) ?: return false
             when {
                 // 初回登録の再試行では、端末固有の中間引数をそのまま引き継ぐ。
                 failedMethod != null -> method.invoke(owner, *args.toTypedArray().apply { this[lastIndex] = resolved })
@@ -273,15 +286,33 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
     private val helper = loader.loadClass(BT_HELPER)
     private val config = helper.instanceField("mA2dpCodecConfig", loader.loadClass("android.bluetooth.BluetoothCodecConfig"))
     private val getCodecType = config.type.instanceGetter("getCodecType", Integer.TYPE)
+    private val a2dpReader = runCatching { A2dpCodecReader(loader, helper, config.type) }.getOrNull()
     private val getBoolean = loader.loadClass("android.os.SystemProperties")
         .getMethod("getBoolean", String::class.java, java.lang.Boolean.TYPE).apply {
             check(Modifier.isStatic(modifiers) && returnType == java.lang.Boolean.TYPE)
             isAccessible = true
         }
 
-    fun resolveOffloadFormat(owner: Any?): Int? {
+    // 純正の getCodec が未登録の拡張コーデックを消去した場合だけ、接続先の設定を読み直す。
+    private class A2dpCodecReader(loader: ClassLoader, helper: Class<*>, configType: Class<*>) {
+        private val a2dp = helper.instanceField("mA2dp")
+        private val getCodecStatus = a2dp.type.getMethod("getCodecStatus",
+            loader.loadClass("android.bluetooth.BluetoothDevice")).apply {
+            check(!Modifier.isStatic(modifiers))
+            isAccessible = true
+        }
+        private val getCodecConfig = getCodecStatus.returnType.instanceGetter("getCodecConfig", configType)
+
+        fun read(owner: Any?, device: Any): Any? = runCatching {
+            val service = a2dp.get(owner) ?: return null
+            val status = getCodecStatus.invoke(service, device) ?: return null
+            getCodecConfig.invoke(status)
+        }.getOrNull()
+    }
+
+    fun resolveOffloadFormat(owner: Any?, device: Any? = null): Int? {
         if (!helper.isInstance(owner)) return null
-        val current = config.get(owner) ?: return null
+        val current = config.get(owner) ?: device?.let { a2dpReader?.read(owner, it) } ?: return null
         val codecType = getCodecType.invoke(current) as Int
         if (codecType != A2dpRecoveryPolicy.CODEC_TYPE_APTX_ADAPTIVE) return null
         return A2dpRecoveryPolicy.resolveInitialA2dpOffloadFormat(
@@ -786,22 +817,24 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         val hasSendHook = sendMessage?.let { method ->
             register(SEND_ID, method) { chain -> interceptSend(chain, expectedMsg) }
         } == true
+        val btCodecHelper = symbols.btHelperOffloadCodec()
         symbols.btHelperGetCodec()?.let { method ->
-            val btCodecHelper = symbols.btHelperOffloadCodec() ?: return@let
+            if (btCodecHelper == null) return@let
             register(BT_CODEC_ID, method) { chain ->
-                // LE Audio 解除直後はオフロード通知が遅れるため、SBC への代替前に形式を補う。
+                // 再起動後や LE Audio 解除直後はオフロード通知が遅れるため、SBC への代替前に形式を補う。
                 val stock = chain.proceed()
                 if (retired || !settings.masterEnabled ||
                     (chain.args.getOrNull(1) as? Int) != A2dpRecoveryPolicy.A2DP_PROFILE ||
                     stock !is AndroidPair<*, *> || (stock.first as? Int) != 0) return@register stock
-                val resolved = runCatching { btCodecHelper.resolveOffloadFormat(chain.thisObject) }
-                    .onFailure { hookWarning(BT_CODEC_ID, it) }.getOrNull() ?: return@register stock
+                val resolved = runCatching {
+                    btCodecHelper.resolveOffloadFormat(chain.thisObject, chain.args.getOrNull(0))
+                }.onFailure { hookWarning(BT_CODEC_ID, it) }.getOrNull() ?: return@register stock
                 btCodecOffloadHits.incrementAndGet()
                 runCatching { sync.scheduleAsyncSync(forceReport = false) }.onFailure { hookWarning(BT_CODEC_ID, it) }
                 AndroidPair(resolved, true)
             }
         }
-        val recovery = symbols.a2dpRecovery()
+        val recovery = symbols.a2dpRecovery(btCodecHelper)
         recovery?.availableMethods?.forEachIndexed { index, method ->
             val id = if (index == 0) AVAILABLE_ID else "$AVAILABLE_ID.overload$index"
             register(id, method) { chain ->

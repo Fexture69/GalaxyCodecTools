@@ -383,6 +383,53 @@ enable_qhs "$name"
 [ "$(cat "$flag")" = 1 ]
 [ "$(cat "$cache")" = "$name" ]
 [ "$(cat "$overlay/$name")" = qhs:1 ]
+
+# 設定直後は次回起動用のファイルを残し、純正の NVM に bind しない。
+qhs_prop="$props.debug.galaxycodectools.qhs_nvm"
+rm -f "$qhs_prop" "${qhs_prop}_state" "${qhs_prop}_file"
+check_qhs_unpublished() {
+    run_module service
+    [ ! -e "$qhs_prop" ]
+    [ ! -e "${qhs_prop}_state" ]
+    [ ! -e "${qhs_prop}_file" ]
+    [ ! -e "$root/qhs_mounts" ]
+    [ ! -e "$pending" ]
+    [ "$(cat "$flag")" = 1 ]
+    [ "$(cat "$MODPATH/qhs_nvm.name")" = "$name" ]
+    [ "$(cat "$overlay/$name")" = "${1:-qhs:1}" ]
+}
+check_qhs_unpublished
+[ "$(cat "$root/init_nvm")" = nvm:1 ]
+
+# 内容が一致しても純正のまま、またはパッチ済みでも内容が異なる場合は公開しない。
+cp "$nvm" "$overlay/$name"
+check_qhs_unpublished nvm:1
+echo qhs:1 > "$overlay/$name"
+echo qhs:2 > "$root/init_nvm"
+check_qhs_unpublished
+
+# 先行マウント済みでも起動未完了、ライブ名の不一致、HAL の異常では撤去も公開もしない。
+cp "$overlay/$name" "$root/init_nvm"
+(export GALAXY_CODEC_BOOT_WAIT=1 boot_completed=0; check_qhs_unpublished)
+(export nv_ver="chip | other.b3f"; check_qhs_unpublished)
+(export bt_health=loop; check_qhs_unpublished)
+
+# 更新直後に post-fs-data が省略されても、init 側の先行マウントから状態を復元する。
+[ ! -e "$pending" ]
+(export GALAXY_CODEC_BOOT_WAIT=1 boot_completed=1; run_module service)
+check_qhs 1 active "$name"
+[ ! -e "$pending" ]
+[ ! -e "$root/qhs_mounts" ]
+[ "$(cat "$nvm")" = nvm:1 ]
+
+# 起動時に記録された失敗や無効化の理由は先行マウントがあっても上書きしない。
+resetprop -n debug.galaxycodectools.qhs_nvm 0
+for reason in auto_rollback patch_failed disabled; do
+    resetprop -n debug.galaxycodectools.qhs_nvm_state "$reason"
+    run_module service
+    check_qhs 0 "$reason" "$name"
+done
+cp "$nvm" "$root/init_nvm"
 . "$MODPATH/customize.sh"
 nv_ver=''
 run_module post-fs-data

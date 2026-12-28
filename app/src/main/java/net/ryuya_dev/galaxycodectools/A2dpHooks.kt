@@ -273,10 +273,21 @@ internal fun readProfileDiagnostics(
     )
 }
 
-private fun adaptiveCounters(status: String): Pair<Long, Int>? {
-    val rejected = status.substringAfter(";aptx_ad_avdt_rej_hits=", "").substringBefore(';').toLongOrNull()
-    val level = status.substringAfter(";aptx_ad_compat_level=", "").substringBefore(';').toIntOrNull()
-    return if (rejected != null && level != null) rejected to level else null
+internal data class AdaptiveCounters(val rejHits: Long, val compatLevel: Int, val rspHits: Long)
+
+internal fun adaptiveCounters(status: String): AdaptiveCounters? {
+    fun value(key: String): String? {
+        val offset = status.indexOf(key)
+        if (offset < 0 || (offset > 0 && status[offset - 1] != ';')) return null
+        val start = offset + key.length
+        val end = status.indexOf(';', start)
+        return status.substring(start, if (end < 0) status.length else end)
+    }
+    return AdaptiveCounters(
+        rejHits = value("aptx_ad_avdt_rej_hits=")?.toLongOrNull() ?: return null,
+        compatLevel = value("aptx_ad_compat_level=")?.toIntOrNull() ?: return null,
+        rspHits = value("aptx_ad_avdt_rsp_hits=")?.toLongOrNull() ?: return null,
+    )
 }
 
 private class CodecRequest(
@@ -1161,7 +1172,7 @@ internal class A2dpHooks(
             val active = activeDevice(service)
             val status = nativeStatus()
             if (updateProfiles(generation, service, service.profileField("mA2dpServiceHelper"), active.getOrNull() ?: device,
-                    active, adaptiveCounters(status)?.second)) publish(generation = generation)
+                    active, adaptiveCounters(status)?.compatLevel)) publish(generation = generation)
         }
     }
 
@@ -1282,7 +1293,7 @@ internal class A2dpHooks(
             val rates = capabilities.fold(0) { mask, codec ->
                 if (index(codec) == 5) mask or codec.sampleRate else mask
             }
-            normalizedAdaptiveConfig(config, rates, counters?.second ?: 0, s)
+            normalizedAdaptiveConfig(config, rates, counters?.compatLevel ?: 0, s)
         } else if (CodecPolicy.unlock(s, type)) {
             val matching = capabilities.filter { index(it) == type }
             matching.firstOrNull()?.let { source ->
@@ -1307,7 +1318,7 @@ internal class A2dpHooks(
             if (activate) pendingActivate.set(request)
             if (pending?.device != device) retry.reset()
             pending = if (s.unlockAptxAdaptive && type == 5 && request != null && counters != null) {
-                retry.recordRequest(type, counters.first, counters.second)
+                retry.recordRequest(type, counters.rejHits, counters.compatLevel, counters.rspHits)
                 request
             } else {
                 retry.reset()
@@ -1348,7 +1359,7 @@ internal class A2dpHooks(
         if (lastPreference.getAndSet(detail) != detail) context.diagnostic("codec_preference", detail)
         reportAsync(reportGeneration) {
             if (updateProfiles(reportGeneration, service, service.profileField("mA2dpServiceHelper"), device, active,
-                    counters?.second)) publish(generation = reportGeneration)
+                    counters?.compatLevel)) publish(generation = reportGeneration)
         }
         if (!activate || retired || pendingActivate.get() !== request) {
             lastActivation.set(null)
@@ -1365,13 +1376,15 @@ internal class A2dpHooks(
         return replacement
     }
 
-    private fun retryIfRejected(device: BluetoothDevice?, current: Int?, counters: Pair<Long, Int>?) {
-        val (hits, level) = counters ?: return
+    private fun retryIfRejected(device: BluetoothDevice?, current: Int?, counters: AdaptiveCounters?) {
+        if (counters == null) return
         synchronized(retry) {
             val request = pending ?: return
             if (retired || device != request.device) return
-            if (current == 5) pending = null
-            if (!retry.shouldRetry(current, hits, level)) return
+            val shouldRetry = retry.shouldRetry(current, counters.rejHits, counters.compatLevel, counters.rspHits)
+            if (!retry.hasPending) pending = null
+            if (!shouldRetry) return
+            val (hits, level) = counters
             val attempt = retry.attempt
             handler.postDelayed({
                 // 待機中の選択変更、切断、成功、ホット更新を再送で上書きしない。
@@ -1432,7 +1445,7 @@ internal class A2dpHooks(
                 val selectable = codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe)
                 val normalized = value.getInt(event)
                 reportAsync(generation) {
-                    val profilesChanged = updateProfiles(generation, service, helper, device, active, counters?.second)
+                    val profilesChanged = updateProfiles(generation, service, helper, device, active, counters?.compatLevel)
                     if (retired || generation != reports.current) return@reportAsync
                     val change = codecStatusChanges.changed(current, selectable, raw, normalized, native)
                     if (change != null || profilesChanged) publish(change, generation)

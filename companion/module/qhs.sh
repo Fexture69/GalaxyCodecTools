@@ -218,6 +218,20 @@ qhs_check_live() {
     fi
 }
 
+qhs_load_target() {
+    qhs_name=$(cat "$MODDIR/qhs_nvm.name" 2>/dev/null) || return 1
+    qhs_valid_name "$qhs_name" || { qhs_name=; return 1; }
+    qhs_stock="$qhs_dir/$qhs_name"
+    qhs_target="$qhs_overlay/$qhs_name"
+}
+
+qhs_can_check_init() {
+    # 名前空間を切り替えられない場合は、現在の名前空間が init と同じことを確認する。
+    [ "$use_ns" = 1 ] && return 0
+    self_ns=$(readlink /proc/self/ns/mnt) && [ -n "$self_ns" ] &&
+        [ "$self_ns" = "$(readlink /proc/1/ns/mnt)" ]
+}
+
 qhs_verify_mount() {
     run_in_init_ns cmp -s "$qhs_stock" "$qhs_target" &&
         run_in_init_ns "$qhs_patcher" bt-nvm --verify-only "$qhs_stock"
@@ -225,11 +239,7 @@ qhs_verify_mount() {
 
 qhs_mount() {
     [ -f "$qhs_target" ] && "$qhs_patcher" bt-nvm --verify-only "$qhs_target" || qhs_fail patch_failed
-    # 同じ名前空間であると確認できた場合を除き、必ず init 側で照合する。
-    if [ "$use_ns" != 1 ]; then
-        self_ns=$(readlink /proc/self/ns/mnt) || qhs_fail mount_failed
-        [ "$self_ns" = "$(readlink /proc/1/ns/mnt)" ] || qhs_fail mount_failed
-    fi
+    qhs_can_check_init || qhs_fail mount_failed
     qhs_verify_mount && return 0
     if { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } && ! has_active_metamodule; then
         qhs_fail no_metamodule
@@ -287,20 +297,30 @@ qhs_wait_for_boot() {
     return 0
 }
 
+qhs_recovery_ready() {
+    # 確認中に設定やライブ名が変わっても、既存の状態や次回起動用のファイルには触れない。
+    [ ! -e "$qhs_pending" ] && qhs_enabled &&
+        qhs_state=$(getprop debug.galaxycodectools.qhs_nvm_state) && [ -z "$qhs_state" ] &&
+        qhs_live_name && { [ -z "$live" ] || [ "$live" = "$qhs_name" ]; } &&
+        [ -f "$qhs_target" ] && qhs_verify_mount >/dev/null 2>&1
+}
+
 qhs_service() {
-    # 起動前の失敗理由や自動復帰を上書きせず、設定操作だけで今の起動を有効にしない。
     if [ ! -e "$qhs_pending" ]; then
-        if qhs_enabled && [ "$(getprop debug.galaxycodectools.qhs_nvm_state)" = unresolved_nvm ] &&
+        qhs_enabled || return 0
+        qhs_state=$(getprop debug.galaxycodectools.qhs_nvm_state) || return 0
+        if [ "$qhs_state" = unresolved_nvm ] &&
            qhs_wait_for_boot && qhs_live_name && [ -n "$live" ]; then
             qhs_remember "$live"
+        # 更新直後に post-fs-data が省略された場合、先行マウントを確認できたときだけ公開する。
+        elif [ -z "$qhs_state" ] && qhs_load_target && qhs_wait_for_boot && qhs_can_check_init &&
+             qhs_recovery_ready && qhs_bt_healthy && qhs_recovery_ready; then
+            qhs_publish active 1 || true
         fi
         return 0
     fi
     qhs_enabled || qhs_fail disabled
-    qhs_name=$(cat "$MODDIR/qhs_nvm.name") || qhs_fail unresolved_nvm
-    qhs_valid_name "$qhs_name" || { qhs_name=; qhs_fail unresolved_nvm; }
-    qhs_stock="$qhs_dir/$qhs_name"
-    qhs_target="$qhs_overlay/$qhs_name"
+    qhs_load_target || qhs_fail unresolved_nvm
     # 起動未完了のまま期限を超えた場合は次回の復帰ガードを残す。
     qhs_wait_for_boot || qhs_fail mount_failed keep_pending
     qhs_enabled && [ -e "$qhs_pending" ] || qhs_fail disabled

@@ -17,6 +17,7 @@ struct AdaptiveFailure {
 };
 
 enum class AdaptiveLatencyTier : uint8_t { Hq = 0, Ll = 1, Ull = 2 };
+enum class AdaptiveAvdtRejKind { Ignore, Transient, CodecConfig };
 
 struct AdaptiveDiagSnapshot {
   AdaptiveFailure peerFailure{}, configFailure{};
@@ -36,7 +37,7 @@ struct AdaptiveDiagSnapshot {
   uint32_t peerSupFeatures{}, negotiatedFeatures{};
   int negotiatedRateHz{};
   uint64_t setPeerOk{}, setPeerFail{}, setConfigOk{}, setConfigFail{};
-  uint64_t prsHits{}, bldHits{};
+  uint64_t prsHits{}, bldHits{}, transientRetryHits{};
   uint8_t peerRawLosc{}, peerRawSigId{};
   size_t peerRawLen{}, txRawLen{};
   AdaptiveWireInfo peerRawBytes{}, txRawBytes{};
@@ -57,8 +58,11 @@ void noteAptxAdaptiveLlMode(uint64_t epoch);
 void resetAptxAdaptiveNegotiation(const char *reason = "reset");
 bool isAptxAdaptiveCapabilityInfo(const uint8_t *info);
 bool isCapabilityTlv(const uint8_t *p, size_t len);
+AdaptiveAvdtRejKind classifyAptxAdaptiveAvdtRej(uint8_t errCode, uint8_t errParam, uint8_t sigId, uint8_t label);
+bool shouldAbortPeerSepOnAvdtRej(uint8_t errCode, uint8_t sigId, bool isAdaptive, uint64_t nowMs = 0);
 uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam,
                                    uint8_t sigId = 0, uint8_t label = 0, uint64_t nowMs = 0);
+bool consumeAptxAdaptiveTransientRetry(uint64_t nowMs = 0);
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs = 0);
 AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
 size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,

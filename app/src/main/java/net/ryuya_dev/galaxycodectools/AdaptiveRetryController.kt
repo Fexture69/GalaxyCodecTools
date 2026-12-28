@@ -22,6 +22,9 @@ internal class AdaptiveRetryController(
     private var cooldownUntil: Long? = null
     private var baselineRejHits = 0L
     private var baselineCompatLevel = 0
+    private var baselineRspHits = 0L
+    val hasPending: Boolean
+        @Synchronized get() = requestedAt != null
     var attempt = 0
         private set
 
@@ -44,10 +47,10 @@ internal class AdaptiveRetryController(
         attempt = 0
     }
 
-    @Synchronized fun recordRequest(codecIndex: Int, rejHits: Long, compatLevel: Int) {
+    @Synchronized fun recordRequest(codecIndex: Int, rejHits: Long, compatLevel: Int, rspHits: Long = 0L) {
         if (inRetry) return
         if (codecIndex != 5) return reset()
-        if (compatLevel < baselineCompatLevel || rejHits < baselineRejHits) reset()
+        if (compatLevel < baselineCompatLevel || rejHits < baselineRejHits || rspHits < baselineRspHits) reset()
         val now = clockMs()
         if (cooldownUntil?.let { now >= it } == true) {
             cooldownUntil = null
@@ -56,11 +59,19 @@ internal class AdaptiveRetryController(
         requestedAt = now
         baselineRejHits = rejHits
         baselineCompatLevel = compatLevel
+        baselineRspHits = rspHits
     }
 
-    @Synchronized fun shouldRetry(currentCodecIndex: Int?, rejHits: Long, compatLevel: Int): Boolean {
-        if (currentCodecIndex == 5 || compatLevel < baselineCompatLevel || rejHits < baselineRejHits) {
+    @Synchronized fun shouldRetry(
+        currentCodecIndex: Int?, rejHits: Long, compatLevel: Int, rspHits: Long = baselineRspHits,
+    ): Boolean {
+        if (compatLevel < baselineCompatLevel || rejHits < baselineRejHits || rspHits < baselineRspHits) {
             reset()
+            return false
+        }
+        if (currentCodecIndex == 5) {
+            // Samsung は構成要求の送信前にも選択を通知する。相手の応答が増えるまで要求を残す。
+            if (rspHits > baselineRspHits) reset()
             return false
         }
         val start = requestedAt ?: return false
@@ -71,6 +82,7 @@ internal class AdaptiveRetryController(
         requestedAt = now
         baselineRejHits = rejHits
         baselineCompatLevel = compatLevel
+        baselineRspHits = rspHits
         attempt++
         // 上限回数を使い切った後のみクールダウンへ入り、1 回の操作内で Level 1 → 2 まで連続到達させる。
         if (attempt >= maxRetries) cooldownUntil = now + cooldownMs

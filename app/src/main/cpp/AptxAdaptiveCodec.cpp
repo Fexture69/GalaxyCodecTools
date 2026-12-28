@@ -1,4 +1,5 @@
 #include "AptxAdaptiveCodec.h"
+#include "AvdtSignals.h"
 #include "NativeEvents.h"
 #include <algorithm>
 #include <atomic>
@@ -43,9 +44,20 @@ struct PeerExtension {
   uint8_t peerCapExtVer{};
   uint32_t peerSupFeatures{};
 };
+
+struct TransientRejection {
+  uint8_t errCode{}, errParam{}, sigId{};
+  uint64_t atMs{};
+};
+constexpr unsigned maxTransientRetries = 3;
+constexpr uint64_t transientRetryWindowMs = 2000, transientRejectionLifetimeMs = 500;
+
 std::mutex diagMutex;
 AdaptiveDiagSnapshot diag{};
 uint64_t lastRejectMs{};
+TransientRejection pendingTransientRej{};
+unsigned transientRetryCount{};
+uint64_t lastTransientRetryMs{};
 AdaptiveWireInfo selectedWire{};
 bool selectedValid{}, selectedFromPeer{};
 uint64_t selectedAtMs{};
@@ -55,6 +67,10 @@ std::array<uint8_t, 256> lastCapability{};
 uint64_t monotonicNowMs() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool inTransientRetryWindow(uint64_t now, uint64_t since) {
+  return now >= since && now - since <= transientRetryWindowMs;
 }
 
 void resetNegotiationLocked(const char *reason, bool keepSelection = false) {
@@ -72,6 +88,9 @@ void resetNegotiationLocked(const char *reason, bool keepSelection = false) {
     selectedAtMs = 0;
   }
   lastRejectMs = 0;
+  pendingTransientRej = {};
+  transientRetryCount = 0;
+  lastTransientRetryMs = 0;
   if (prev) recordEvent("AD_COMPAT", "reset=%s prev=%u", reason ? reason : "reset", unsigned(prev));
 }
 
@@ -407,22 +426,77 @@ void resetAptxAdaptiveNegotiation(const char *reason) {
   resetNegotiationLocked(reason);
 }
 
+AdaptiveAvdtRejKind classifyAptxAdaptiveAvdtRej(uint8_t errCode, uint8_t errParam, uint8_t sigId, uint8_t label) {
+  using Kind = AdaptiveAvdtRejKind;
+  if (errCode < 0x10 || (!sigId && !label)) return Kind::Ignore;
+  // OPEN の時点では相手が既に構成を受理している。
+  if (sigId == 6) return Kind::Transient;
+  if (!isAvdtConfigSignal(sigId)) return Kind::Ignore;
+  if (errCode == 0x12 || errCode == 0x13 || errCode == 0x14 || errCode == 0x31)
+    return Kind::Transient;
+  // カテゴリの指定があり、メディアコーデック以外での拒否なら構成を維持する。
+  if (!isA2dpCodecError(errCode) && errParam != 0 && errParam != 0x07) return Kind::Transient;
+  return Kind::CodecConfig;
+}
+
+bool shouldAbortPeerSepOnAvdtRej(uint8_t errCode, uint8_t sigId, bool, uint64_t) {
+  // OPEN 拒否時だけ受理済みの構成を解放する。SEP_IN_USE への再度の ABORT は応答待ちで通信を塞ぐ。
+  return sigId == 6 && errCode >= 0x10;
+}
+
 uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam,
                                    uint8_t sigId, uint8_t label, uint64_t nowMs) {
   std::lock_guard lock(diagMutex);
-  // 内部エラーや要求を特定できない通知は相手からの構成拒否ではない。
-  if (rejected && (errCode < 0x10 || (!sigId && !label))) return diag.compatLevel;
-  if (rejected) lastRejectMs = nowMs ? nowMs : monotonicNowMs();
-  if (rejected && diag.compatLevel < 2) {
+  if (!rejected) {
+    // 構成に成功しても短時間の再試行回数はリセットしない。
+    pendingTransientRej = {};
+    if (diag.compatLevel > 0) recordEvent("AD_COMPAT", "ok level=%u", unsigned(diag.compatLevel));
+    return diag.compatLevel;
+  }
+  if (sigId == 6) {
+    // OPEN 拒否後は ABORT の応答直後でも相手の SEP が解放中のため、即時の再構成を避ける。
+    pendingTransientRej = {};
+    return diag.compatLevel;
+  }
+  const auto kind = classifyAptxAdaptiveAvdtRej(errCode, errParam, sigId, label);
+  if (kind == AdaptiveAvdtRejKind::Ignore) return diag.compatLevel;
+  const auto now = nowMs ? nowMs : monotonicNowMs();
+  if (kind == AdaptiveAvdtRejKind::Transient) {
+    // 再試行を使い切っても構成時のリソース不足が続く場合だけ、互換設定へ進む。
+    const bool persistentResourceError = isAvdtConfigSignal(sigId) && errCode == 0x81 &&
+        transientRetryCount >= maxTransientRetries && inTransientRetryWindow(now, lastTransientRetryMs);
+    if (!persistentResourceError) {
+      pendingTransientRej = {errCode, errParam, sigId, now};
+      return diag.compatLevel;
+    }
+  }
+  pendingTransientRej = {};
+  lastRejectMs = now;
+  if (diag.compatLevel < 2) {
     ++diag.compatLevel;
     ++diag.llEpoch;
     diag.ullActive = diag.llActive = false;
     recordEvent("AD_COMPAT", "level=%u rej=%02x/%02x", unsigned(diag.compatLevel),
                 unsigned(errCode), unsigned(errParam));
-  } else if (!rejected && diag.compatLevel > 0) {
-    recordEvent("AD_COMPAT", "ok level=%u", unsigned(diag.compatLevel));
   }
   return diag.compatLevel;
+}
+
+bool consumeAptxAdaptiveTransientRetry(uint64_t nowMs) {
+  std::lock_guard lock(diagMutex);
+  if (!pendingTransientRej.sigId) return false;
+  const auto rejection = pendingTransientRej;
+  pendingTransientRej = {};
+  const auto now = nowMs ? nowMs : monotonicNowMs();
+  if (now < rejection.atMs || now - rejection.atMs > transientRejectionLifetimeMs) return false;
+  if (!inTransientRetryWindow(now, lastTransientRetryMs)) transientRetryCount = 0;
+  if (transientRetryCount >= maxTransientRetries) return false;
+  ++transientRetryCount;
+  lastTransientRetryMs = now;
+  ++diag.transientRetryHits;
+  recordEvent("AD_REJ_RETRY", "count=%u err=%02x/%02x sig=%u", transientRetryCount,
+              unsigned(rejection.errCode), unsigned(rejection.errParam), unsigned(rejection.sigId));
+  return true;
 }
 
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs) {
@@ -472,9 +546,16 @@ static AdaptiveWireInfo makeWire(const uint8_t *compactInfo, bool isCapability, 
                                  const AdaptiveDiagSnapshot &state) {
   AdaptiveOta ota;
   if (!parseAptxAdaptiveOta(compactInfo, ota)) return {};
+  const bool allowR22 = r22Enabled && !limitToR21(state);
+  const bool allowLosslessCap = allowR22 && state.qhsActive;
+  uint32_t features = localFeatures(allowR22);
+  if (isCapability && !allowLosslessCap) {
+    // 相手主導の 44.1 kHz Lossless 選択を防ぐ。単一レートの広告は空にしない。
+    if (ota.rates != losslessRate.mask) ota.rates &= ~losslessRate.mask;
+    features &= ~0x10u;
+  }
   AdaptiveWireInfo wire{avdtAdaptiveCodecLen, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
   std::copy(ota.ttp.begin(), ota.ttp.end(), wire.begin() + 11);
-  uint32_t features = localFeatures(r22Enabled);
   if (!isCapability) {
     if (useLegacyExtension(state)) {
       wire[18] = 0;
@@ -483,7 +564,7 @@ static AdaptiveWireInfo makeWire(const uint8_t *compactInfo, bool isCapability, 
     }
     features = mergedFeatures(state, r22Enabled);
     // 能力広告と異なり、構成要求で Lossless を選べるのは 44.1 kHz の R2.2 だけ。
-    if (!(ota.rates & 0x40u) || !r22Enabled || limitToR21(state)) features &= ~0x10u;
+    if (!(ota.rates & losslessRate.mask) || !allowR22) features &= ~0x10u;
   }
   wire[18] = 1;
   write(wire.data(), 19, features);

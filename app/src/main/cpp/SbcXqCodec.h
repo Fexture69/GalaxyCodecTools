@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AvdtSignals.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -95,14 +96,10 @@ constexpr SbcXqHalAdjustment computeSbcXqHalAdjustment(SbcXqMode mode, int hz, i
           targetBp != maxBp};
 }
 
-constexpr bool isAvdtConfigSignal(uint8_t sig) {
-  return sig == 3 || sig == 9;  // SETCONFIG または RECONFIGURE
-}
-
 constexpr bool shouldSbcXqFallbackOnAvdtRej(uint8_t err, uint8_t param, uint8_t sig) {
   if (!isAvdtConfigSignal(sig)) return false;
   // A2DP のコーデック固有エラーはカテゴリが省略されても拾う。
-  if (err >= 0xc1 && err <= 0xce) return true;
+  if (isA2dpCodecError(err)) return true;
   // 成功と再構成時の一時的な競合（SEP_IN_USE、BAD_STATE）は設定の拒否に含めない。
   return param == 0x07 && err != 0 && err != 0x13 && err != 0x31;
 }

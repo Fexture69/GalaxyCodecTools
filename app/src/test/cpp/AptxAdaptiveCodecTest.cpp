@@ -125,10 +125,33 @@ void checkWire() {
   static_assert(avdtCodecSize == 20 && avdtAdaptiveWireSize == 43);
   AdaptiveWireInfo expected{42, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 0x2e,
                             69, 100, 100, 100, 100, 100, 0, 1, 0x17, 0, 0, 0x0f, 2, 3, 3, 3, 0, 0xaa};
-  assert(buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, true) == expected);
-  expected[19] = 3;
-  assert(buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, false) == expected);
+  const auto checkAdvertisement = [&](bool qhs, bool r22, uint8_t rates, uint32_t features) {
+    setAptxAdaptiveQhsActive(qhs);
+    const auto &caps = aptxAdaptiveSourceCaps();
+    const auto wire = buildAptxAdaptiveWireOta(caps.data(), true, r22);
+    auto advertisement = expected;
+    advertisement[9] = rates;
+    advertisement[19] = uint8_t(features);
+    assert(wire == advertisement && load<uint32_t>(wire.data() + 19) == features);
+    std::array<uint8_t, 1 + avdtAdaptiveWireSize> tx{7};
+    std::copy_n(caps.begin(), 1 + caps[0], tx.begin() + 1);
+    auto end = tx.data() + 2 + caps[0];
+    assert(expandAptxAdaptiveAvdtTlv(tx.data(), &end, tx.size(), r22));
+    assert(end == tx.data() + tx.size() && std::equal(wire.begin(), wire.end(), tx.begin() + 1));
+    assert(adaptiveDiagSnapshot().txRawBytes == wire);
+  };
+  // 相手から能力を受信する前の広告も、送信時点の QHS と R2.2 の状態に合わせる。
+  checkAdvertisement(false, true, 0xb0, 0x0f000007);
+  const auto only44100 = buildAptxAdaptiveOta({0x40, 0x2e});
+  const auto singleRate = buildAptxAdaptiveWireOta(only44100.data(), true, true);
+  assert(singleRate[9] == 0x40 && load<uint32_t>(singleRate.data() + 19) == 0x0f000007);
+  const auto config44100 = buildAptxAdaptiveOta({0x40, 0x08});
+  const auto request = buildAptxAdaptiveWireOta(config44100.data(), false, true);
+  assert(request[9] == 0x40 && load<uint32_t>(request.data() + 19) == 0x0f000017);
+  checkAdvertisement(true, true, 0xf0, 0x0f000017);
+  checkAdvertisement(true, false, 0xb0, 0x0f000003);
   auto selected = buildAptxAdaptiveOta({0xa3, 0xc2, {5, 0, 7, 8, 9, 10}});
+  expected[19] = 3;
   expected[9] = 0xa0;
   expected[10] = 2;
   expected[11] = 5;
@@ -218,8 +241,10 @@ void checkWire() {
     std::memcpy(tx.data() + 1, buildAptxAdaptiveOta(caps).data(), 19);
     auto end = tx.data() + 20;
     assert(expandAptxAdaptiveAvdtTlv(tx.data(), &end, 44, true));
-    assert(tx[19] == 1 && tx[20] == 0x17 && tx[29] == 0xaa);
+    // 相手が旧拡張を使う場合、QHS が有効でも広告は R2.1 に制限する。
+    assert(tx[19] == 1 && tx[20] == 0x03 && tx[29] == 0xaa);
   }
+  setAptxAdaptiveQhsActive(false);
   std::array<uint8_t, 64> malformed{7};
   std::memcpy(malformed.data() + 1, selected.data(), 19);
   malformed[20] = 4;
@@ -258,6 +283,111 @@ void resetPeer() {
   assert(!adaptiveDiagSnapshot().compatLevel && !adaptiveDiagSnapshot().peerHasExt);
 }
 
+void checkAvdtClassification() {
+  using Kind = AdaptiveAvdtRejKind;
+  for (auto sig : {0, 2, 5, 7, 8, 12}) {
+    assert(classifyAptxAdaptiveAvdtRej(0xc1, 7, sig, 1) == Kind::Ignore);
+    assert(classifyAptxAdaptiveAvdtRej(0x81, 1, sig, 0) == Kind::Ignore);
+  }
+  for (auto sig : {3, 6, 9}) {
+    assert(classifyAptxAdaptiveAvdtRej(0x0f, 1, sig, 1) == Kind::Ignore);
+    for (auto err : {0x12, 0x13, 0x14, 0x31})
+      for (auto param : {0, 1, 7})
+        assert(classifyAptxAdaptiveAvdtRej(err, param, sig, 0) == Kind::Transient);
+    for (auto err : {0x10, 0x11, 0x18, 0x1a, 0x29, 0x81, 0xc0, 0xcf}) {
+      assert(classifyAptxAdaptiveAvdtRej(err, 1, sig, 1) == Kind::Transient);
+      for (auto param : {0, 7})
+        assert(classifyAptxAdaptiveAvdtRej(err, param, sig, 0) ==
+               (sig == 6 ? Kind::Transient : Kind::CodecConfig));
+    }
+    for (int err = 0xc1; err <= 0xce; ++err)
+      assert(classifyAptxAdaptiveAvdtRej(err, 1, sig, 1) == (sig == 6 ? Kind::Transient : Kind::CodecConfig));
+  }
+}
+
+void checkPeerSepAbort() {
+  for (bool adaptive : {false, true}) {
+    assert(!shouldAbortPeerSepOnAvdtRej(0x0f, 6, adaptive, 100));
+    assert(shouldAbortPeerSepOnAvdtRej(0x10, 6, adaptive, 100));
+    assert(shouldAbortPeerSepOnAvdtRej(0x31, 6, adaptive, 100));
+    assert(shouldAbortPeerSepOnAvdtRej(0x31, 6, adaptive, 101));
+    for (auto sig : {3, 7, 9}) {
+      assert(!shouldAbortPeerSepOnAvdtRej(0x13, sig, adaptive, 101));
+      assert(!shouldAbortPeerSepOnAvdtRej(0x13, sig, adaptive, 2202));
+      assert(!shouldAbortPeerSepOnAvdtRej(0x81, sig, adaptive, 2203));
+    }
+  }
+}
+
+void checkTransientRetry() {
+  for (auto sig : {3, 9}) {
+    for (auto err : {0x12, 0x13, 0x14, 0x31, 0x18, 0x81}) {
+      resetAptxAdaptiveNegotiation();
+      assert(!noteAptxAdaptiveAvdtResult(true, err, 1, sig, 4, 100));
+      assert(consumeAptxAdaptiveTransientRetry(100));
+      assert(!consumeAptxAdaptiveTransientRetry(100));
+    }
+  }
+  resetAptxAdaptiveNegotiation();
+  const auto initial = adaptiveDiagSnapshot();
+  const auto reject = [](uint64_t now) { return noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, now); };
+  assert(noteAptxAdaptiveAvdtResult(true, 0x31, 0, 7, 1, 100) == 0);
+  assert(!consumeAptxAdaptiveTransientRetry(100));
+  assert(reject(200) == 0);
+  assert(!consumeAptxAdaptiveTransientRetry(199));
+  assert(!consumeAptxAdaptiveTransientRetry(200));
+  assert(reject(300) == 0);
+  assert(!consumeAptxAdaptiveTransientRetry(801));
+  assert(reject(900) == 0);
+  assert(!noteAptxAdaptiveAvdtResult(false, 0, 0));
+  assert(!consumeAptxAdaptiveTransientRetry(901));
+  assert(reject(1000) == 0);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x07, 0, 3, 1, 1001) == 0);
+  assert(consumeAptxAdaptiveTransientRetry(1500));
+  assert(!consumeAptxAdaptiveTransientRetry(1500));
+  assert(std::strstr(nativeEvents.read().data(), "AD_REJ_RETRY count=1 err=81/01 sig=3"));
+  // OPEN 拒否では、直前の SETCONFIG 拒否で残った予約も破棄する。
+  assert(!noteAptxAdaptiveAvdtResult(true, 0x13, 1, 3, 2, 1600));
+  assert(!noteAptxAdaptiveAvdtResult(true, 0x31, 0, 6, 1, 1600));
+  assert(!consumeAptxAdaptiveTransientRetry(1600));
+  // 構成成功を挟んでも一時拒否の再試行には上限がある。
+  for (uint64_t now : {2500, 3500, 4500}) {
+    assert(!noteAptxAdaptiveAvdtResult(false, 0, 0));
+    assert(!noteAptxAdaptiveAvdtResult(true, 0x13, 1, 3, 2, now));
+    assert(consumeAptxAdaptiveTransientRetry(now) == (now != 4500));
+  }
+  for (auto err : {0x12, 0x13, 0x14, 0x31, 0x18, 0x81}) {
+    const int sig = err == 0x81 ? 6 : 3;
+    assert(!noteAptxAdaptiveAvdtResult(true, err, 1, sig, 4, 5000));
+    assert(!consumeAptxAdaptiveTransientRetry(5000));
+  }
+  assert(adaptiveDiagSnapshot().llEpoch == initial.llEpoch);
+  assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 3);
+  // 最後の許可からちょうど 2 秒では構成時の 0x81 だけが互換設定へ進む。
+  assert(reject(5500) == 1);
+  assert(!consumeAptxAdaptiveTransientRetry(5501));
+  assert(noteAptxAdaptiveAvdtResult(true, 0x31, 0, 6, 1, 5501) == 1);
+  assert(!consumeAptxAdaptiveTransientRetry(5501));
+  assert(adaptiveDiagSnapshot().llEpoch == initial.llEpoch + 1);
+  assert(reject(5501) == 1);
+  assert(consumeAptxAdaptiveTransientRetry(5501));
+  assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 4);
+  assert(reject(5502) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 1, 9, 1, 5503) == 2);
+  assert(!consumeAptxAdaptiveTransientRetry(5503));
+  assert(reject(5504) == 2);
+  resetAptxAdaptiveNegotiation();
+  assert(!consumeAptxAdaptiveTransientRetry(5505));
+  for (uint64_t now : {5506, 5507, 5508}) {
+    assert(!reject(now));
+    assert(consumeAptxAdaptiveTransientRetry(now));
+  }
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 9, 1, 5509) == 1);
+  assert(!consumeAptxAdaptiveTransientRetry(5509));
+  assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 7);
+  resetAptxAdaptiveNegotiation();
+}
+
 void checkReconnect() {
   uint8_t tlv[]{7, 10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 2};
   assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 2, 100));
@@ -266,8 +396,9 @@ void checkReconnect() {
   assert(noteAptxAdaptiveAvdtResult(true, 0xc2, 7, 0, 0, 400) == 0);
   assert(noteAptxAdaptiveAvdtResult(true, 0xc2, 7, 3, 1, 500) == 1);
   assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 0, 0, 600) == 1);
-  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 700) == 2);
-  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 1000) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 700) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 7, 3, 4, 1000) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 1200) == 2);
   assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 0, 0, 1500) == 2);
   tlv[10] = 0x10;
   assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 3, 2000));
@@ -329,6 +460,7 @@ void checkCompatibility(uint8_t *obj) {
   std::array<uint8_t, 44> tlv{7};
   const auto caps = buildAptxAdaptiveWireOta(info.data(), true, true);
   std::copy(caps.begin(), caps.end(), tlv.begin() + 1);
+  tlv[10] = 0xf0;
   const auto peer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[verified.setPeerSlot]);
   auto capture = [&](uint8_t sig) { assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), sig)); };
   auto select = [&](uint8_t request, uint8_t rate, uint8_t mode) {
@@ -415,6 +547,12 @@ void checkCompatibility(uint8_t *obj) {
   info[10] = tlv[11] = 0x0a;
   capture(12);
   assert(!adaptiveDiagSnapshot().negotiatedFeatures);
+  // チャネル切断中の競合では、R2.2 の拡張も 44.1 / 96 kHz の選択肢も維持する。
+  assert(!noteAptxAdaptiveAvdtResult(true, 0x31, 0, 6, 1));
+  assert(!consumeAptxAdaptiveTransientRetry());
+  assert(!noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 1));
+  assert(consumeAptxAdaptiveTransientRetry());
+  assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 11);
   checkHalExtension(1, 0x0f000087, 2);
   checkHalExtension(1, 0x0f000097);
   assert(select(2, 0x10, 0x08)[19] == 0x87);
@@ -468,7 +606,9 @@ void checkCompatibility(uint8_t *obj) {
   checkHalExtension(0, 0, 2);
   checkHalExtension(0, 0, 8);
   info[9] = 0xf0;
-  assert(buildAptxAdaptiveWireOta(info.data(), true, true) == caps);
+  auto limitedCaps = caps;
+  limitedCaps[19] = 0x03;
+  assert(buildAptxAdaptiveWireOta(info.data(), true, true) == limitedCaps);
   tlv[19] = 0;
   capture(2);
   assert(!adaptiveDiagSnapshot().compatLevel);
@@ -628,6 +768,15 @@ void checkLowLatency(uint8_t *obj) {
   check(2, true);
   assert(adaptiveDiagSnapshot().llFallbackHits == hits + 2);
   setAptxAdaptiveUltraLowLatency(true);
+  check(2, true, true);
+  const auto epoch = adaptiveDiagSnapshot().llEpoch;
+  assert(!noteAptxAdaptiveAvdtResult(true, 0x13, 1, 3));
+  const auto transient = adaptiveDiagSnapshot();
+  assert(transient.llEpoch == epoch && transient.llActive && transient.ullActive);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x18, 7, 3) == 1);
+  const auto incompatible = adaptiveDiagSnapshot();
+  assert(incompatible.llEpoch == epoch + 1 && !incompatible.llActive && !incompatible.ullActive);
+  resetAptxAdaptiveNegotiation();
   check(2, true, true);
   check(8, false);
   check(1, false);
@@ -795,6 +944,9 @@ void checkHal(Ttp ttp, int expectedChannel) {
 int main() {
   checkEncoder();
   checkCapabilities();
+  checkAvdtClassification();
+  checkPeerSepAbort();
+  checkTransientRetry();
   checkReconnect();
   checkOta();
   checkSourceCapsAndEquals();

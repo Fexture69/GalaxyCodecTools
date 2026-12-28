@@ -163,6 +163,11 @@ std::atomic<uint8_t (*)(void *, Info, uint16_t, uint8_t *, uint8_t)> originalAvd
 std::atomic<void (*)(uint8_t **, const void *)> originalAvdtBld{};
 using SetconfigHandler = void (*)(void *, Info);
 std::atomic<SetconfigHandler> originalAvdtRej{}, originalAvdtRsp{};
+using AvdtScbAbort = void (*)(void *, void *);
+std::atomic<AvdtScbAbort> avdtScbSndAbort{};
+std::atomic<uint64_t> avdtRejAbortHits{};
+using DisableCurrentCodecFn = bool (*)(void *, const void *, uint8_t *, uint8_t *);
+std::atomic<DisableCurrentCodecFn> originalDisableCurrentCodec{};
 std::atomic<uint64_t> avdtRejHits{}, avdtRspHits{};
 std::atomic<uint64_t> avdtLastRejection{}, adLastRejection{}, adRejHits{}, adRspHits{};
 std::atomic<uint64_t> halCalls{}, nullOrigHits{}, adCreateFail{}, sinkAacCtorFail{};
@@ -577,6 +582,7 @@ void avdtMsgBldCfgHook(uint8_t **p, const void *cfg) {
   }
   // 他形式の TLV は参照だけにとどめ、展開失敗にも数えない。
   if (codec.adaptive() && adaptiveEnabled()) {
+    refreshAdaptiveQhs();
     expandAptxAdaptiveAvdtTlv(start, p, 512, adaptiveR22Enabled());
   } else {
     recordEvent("AVDT_BLD", "codec=%s losc=%u expanded=0 cap=%d", codec.name().data(), unsigned(codec.losc), codec.isCap);
@@ -621,6 +627,15 @@ void avdtSetconfigRejHook(void *scb, Info data) {
       recordEvent("AVDT_REJ", "err=%02x param=%02x label=%u seid=%u sig=%u tx=%s", unsigned(data[0]),
                   unsigned(data[1]), unsigned(data[2]), unsigned(data[3]), unsigned(data[4]), codec.name().data());
     else recordEvent("AVDT_REJ", "null tx=%s", codec.name().data());
+    // OPEN 拒否時は純正処理が peer_seid を消す前に ABORT をキューに積む。
+    if (scb && data && shouldAbortPeerSepOnAvdtRej(data[0], data[4], adaptiveEnabled() && codec.adaptive())) {
+      if (auto abortFn = avdtScbSndAbort.load()) {
+        abortFn(scb, nullptr);
+        ++avdtRejAbortHits;
+        recordEvent("AVDT_ABORT_REJ", "err=%02x sig=%u tx=%s", unsigned(data[0]), unsigned(data[4]),
+                    codec.name().data());
+      }
+    }
   }
   if (auto original = loadOriginal(originalAvdtRej)) original(scb, data);
 }
@@ -641,6 +656,13 @@ void avdtSetconfigRspHook(void *scb, Info data) {
                 static_cast<unsigned long long>(hits), codec.name().data());
   }
   if (auto original = loadOriginal(originalAvdtRsp)) original(scb, data);
+}
+
+bool btaAvCoDisableCurrentCodecHook(void *btaAvCo, const void *peerAddress, uint8_t *codecInfo, uint8_t *sepInfoIdx) {
+  // 構成の一時拒否の直後だけ、純正の再オープン処理に同じコーデックと SEP を渡す。
+  if (adaptiveEnabled() && codecInfo && isAptxAdaptiveCodecInfo(codecInfo) && consumeAptxAdaptiveTransientRetry())
+    return true;
+  return delegate(originalDisableCurrentCodec, btaAvCo, peerAddress, codecInfo, sepInfoIdx);
 }
 
 void btaAvOffloadRspHook(Info param) {
@@ -1616,8 +1638,15 @@ bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprot
   return false;
 }
 
+// ABORT はフックせず、コアの再有効化時にも探索済みの送信関数を使う。
+void refreshAvdtAbortTarget() {
+  const auto address = enabled() ? targets.avdtScbSndAbortReq : 0;
+  avdtScbSndAbort.store(address ? reinterpret_cast<AvdtScbAbort>(address) : nullptr);
+}
+
 void installTargets() noexcept {
   Transaction tx{};
+  avdtScbSndAbort = nullptr;
   // 通話コンテキストの登録と解除は A2DP 本体の成否から独立させる。
   if (targets.leAudioContextOverride || targets.leAudioEncodingMetadata) {
     const auto backend = callAudioBackend();
@@ -1644,6 +1673,7 @@ void installTargets() noexcept {
       coreFailStep = "none";
       coreFailRc = 0;
       ready = true;
+      refreshAvdtAbortTarget();
       state = targets.create && targets.update && targets.sinkSupported && targets.getDecoder
                   ? "installed" : "partial";
       recordEvent("HOOK", "core=%s", state.load());
@@ -1653,6 +1683,8 @@ void installTargets() noexcept {
         installDiagnostic("avdtSetconfigRej", targets.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
         installDiagnostic("avdtSetconfigRsp", targets.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
       }
+      installDiagnostic("btaAvCoDisableCurrentCodec", targets.btaAvCoDisableCurrentCodec,
+                        btaAvCoDisableCurrentCodecHook, originalDisableCurrentCodec, tx);
       if (targets.hasLeAudioPreferredMatch()) {
         installDiagnostic("leAudioPreferredMatch", targets.leAudioPreferredMatch,
                           leAudioPreferredMatchHook, originalLeAudioPreferredMatch, tx);
@@ -1667,6 +1699,7 @@ void installTargets() noexcept {
     }
   } catch (...) {
   }
+  avdtScbSndAbort = nullptr;
   tx.rollback();
   coreFailStep = tx.rc ? tx.step : "inline_gates";
   coreFailRc = tx.rc ? tx.rc : -1;
@@ -1746,6 +1779,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadAptxHd = offload;
   offloadLdac = ldac;
   masterEnabled = master;
+  refreshAvdtAbortTarget();
   if (master && (!examined || (ldac && !ldacExamined)))
     requestInstall();
 }
@@ -1877,10 +1911,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       ";le_pref_match_ready=%d;le_pref_match_hits=%" PRIu64 ";rva_le_pref_match=0x%" PRIxPTR
       ";le_ase_stride=0x%zx;le_req_stride=0x%zx;"
       "rva_avdt_prs=0x%llx;rva_avdt_bld=0x%llx;rva_avdt_rej=0x%llx;rva_avdt_rsp=0x%llx;"
+      "rva_avdt_abort=0x%llx;rva_disable_codec=0x%llx;"
       "aptx_ad_prs_hits=%llu;aptx_ad_bld_hits=%llu;aptx_ad_setpeer_ok=%llu;aptx_ad_setpeer_fail=%llu;"
       "aptx_ad_setcfg_ok=%llu;aptx_ad_setcfg_fail=%llu;"
       "avdt_rej_hits=%" PRIu64 ";avdt_rsp_hits=%" PRIu64 ";avdt_last_rej_err=0x%x;avdt_last_rej_param=0x%x;"
       "avdt_last_rej_label=%u;avdt_last_rej_seid=%u;avdt_last_rej_sig=%u;"
+      "avdt_rej_abort_hits=%" PRIu64 ";"
       "hal_calls=%" PRIu64 ";hal_skip_reason=%s;core_fail_step=%s;core_fail_rc=%d;ad_fail_step=%s;ad_fail_rc=%d;"
       "inline_patch_err=%s;null_orig_hits=%" PRIu64 ";ad_create_fail=%" PRIu64 ";sink_aac_ctor_fail=%" PRIu64 ";"
       "sink_aac_decoded_frames=%" PRIu64 ";sink_aac_parse_fail=%" PRIu64 ";sink_aac_codec_fail=%" PRIu64 ";"
@@ -1894,6 +1930,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ad_peer_sup_features=0x%x;aptx_ad_negotiated_features=0x%x;aptx_ad_negotiated_rate_hz=%d;"
       "aptx_ad_negotiated_mode=0x%x;aptx_ad_peer_sig=%u;"
       "aptx_ad_compat_level=%u;aptx_ad_r22_peer_cap=%d;"
+      "aptx_ad_rej_retry_hits=%" PRIu64 ";"
       "aptx_ad_avdt_rej_hits=%llu;aptx_ad_last_rej_err=0x%x;aptx_ad_last_rej_param=0x%x;aptx_ad_avdt_rsp_hits=%llu;"
       "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s;"
       "aptx_ll_ready=%d;aptx_ll_hits=%llu;aptx_ll_init_hits=%llu;aptx_ll_equals_hits=%llu;aptx_ll_enc_hits=%llu;"
@@ -1959,11 +1996,13 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       rva(scan.avdtMsgBldCfg ? scan.avdtMsgBldCfg : ad.avdtMsgBldCfg),
       rva(scan.avdtSetconfigRej ? scan.avdtSetconfigRej : ad.avdtSetconfigRej),
       rva(scan.avdtSetconfigRsp ? scan.avdtSetconfigRsp : ad.avdtSetconfigRsp),
+      rva(scan.avdtScbSndAbortReq), rva(scan.btaAvCoDisableCurrentCodec),
       static_cast<unsigned long long>(diag.prsHits), static_cast<unsigned long long>(diag.bldHits),
       static_cast<unsigned long long>(diag.setPeerOk), static_cast<unsigned long long>(diag.setPeerFail),
       static_cast<unsigned long long>(diag.setConfigOk), static_cast<unsigned long long>(diag.setConfigFail),
       avdtRejHits.load(), avdtRspHits.load(), unsigned(rejection & 255), unsigned((rejection >> 8) & 255),
       unsigned((rejection >> 16) & 255), unsigned((rejection >> 24) & 255), unsigned((rejection >> 32) & 255),
+      avdtRejAbortHits.load(),
       halCalls.load(), halSkipReason.load(), coreFailStep.load(), coreFailRc.load(), adFailStep.load(), adFailRc.load(),
       inlinePatchError.load(), nullOrigHits.load(), adCreateFail.load(), sinkAacCtorFail.load(),
       aac.decodedFrames, aac.parseFail, aac.codecFail, aac.inputTimeout, aac.drainFail, aac.requeuedAfterDrain,
@@ -1973,6 +2012,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       diag.bldFail, diag.bldReason, diag.halCfgFail, diag.halCfgReason, diag.halTag, diag.peerHasExt,
       unsigned(diag.peerCapExtVer), diag.peerSupFeatures, diag.negotiatedFeatures, diag.negotiatedRateHz,
       unsigned(diag.negotiatedMode), unsigned(diag.peerRawSigId), unsigned(diag.compatLevel), diag.peerR22Cap,
+      diag.transientRetryHits,
       static_cast<unsigned long long>(adRejHits.load()), unsigned(adRejection & 255), unsigned((adRejection >> 8) & 255),
       static_cast<unsigned long long>(adRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data(),
       aptxLlReady.load(), static_cast<unsigned long long>(aptxLlHits.load()),

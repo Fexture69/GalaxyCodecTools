@@ -26,8 +26,29 @@ class A2dpRecoveryPolicyTest {
 
     private fun resolve(
         trigger: Trigger, profile: Int = 2, output: Int = 0x80, state: Int = 2, connected: Boolean = false,
-        scheduled: Boolean = false, codec: Int = sbc, offloadEnabled: Int = 1,
-    ) = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state, connected, scheduled, codec, offloadEnabled)
+        scheduled: Boolean = false, codec: Int = sbc, offloadEnabled: Int = 1, initialOffloadFormat: Int? = null,
+    ) = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state, connected, scheduled, codec,
+        offloadEnabled, initialOffloadFormat)
+
+    @Test fun confirmedInitialOffloadRecoversBothPathsBeforeTheOffloadNotification() {
+        for (trigger in Trigger.entries) {
+            for (codec in listOf(0, sbc)) {
+                assertEquals(offload, resolve(trigger, codec = codec, offloadEnabled = 0, initialOffloadFormat = offload))
+            }
+            assertNull(resolve(trigger, connected = true, offloadEnabled = 0, initialOffloadFormat = offload))
+            assertNull(resolve(trigger, scheduled = true, offloadEnabled = 0, initialOffloadFormat = offload))
+        }
+        assertEquals(offload, resolve(Trigger.CONFIG_CHANGE, codec = sbc, offloadEnabled = 1, initialOffloadFormat = offload))
+        assertNull(resolve(Trigger.AVAILABILITY, offloadEnabled = 0, initialOffloadFormat = sbc))
+        assertNull(resolve(Trigger.CONFIG_CHANGE, codec = 0, offloadEnabled = 0, initialOffloadFormat = sbc))
+    }
+
+    @Test fun availabilityNeverRetriesTheSameOffloadFormat() {
+        for (enabled in listOf(0, 1)) {
+            assertNull(resolve(Trigger.AVAILABILITY, codec = offload, offloadEnabled = enabled,
+                initialOffloadFormat = offload))
+        }
+    }
 
     @Test fun configChangePrefersReportedCodecAndOnlySubstitutesConfirmedOffload() {
         for (enabled in listOf(-1, 0, 1, 2)) {

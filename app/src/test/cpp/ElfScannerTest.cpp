@@ -829,6 +829,8 @@ void checkPlaybackDiagnostics() {
   const auto ambiguous = resolveAptxAdaptive(f.image(), {.avdtSetconfigRej = response}, true);
   assert(!ambiguous.btifA2dpOnStarted && !ambiguous.btaAvOffloadRsp && !ambiguous.aptxAdConflictMask);
   assert(ambiguous.halClientStartSession == session);
+  const auto reserved = resolveAptxAdaptive(f.image(), {.btaAvCoDisableCurrentCodec = response}, true);
+  assert(!reserved.btaAvOffloadRsp && reserved.halClientStartSession == session && !reserved.aptxAdConflictMask);
 }
 
 void checkScheduledHal() {
@@ -1169,6 +1171,57 @@ Address emitAvdtBuilder(Fixture &f) {
   return entry;
 }
 
+void checkDisableCurrentCodec() {
+  constexpr char name[] = "DisableCurrentCodec";
+  constexpr char log[] = "Failed to disable current codec for peer {}";
+  for (bool nameFirst : {false, true}) {
+    Fixture f;
+    f.source();
+    const auto core = f.scan();
+    const auto expect = [&](Address address) {
+      const auto t = f.scan();
+      assert(t.btaAvCoDisableCurrentCodec == address && t.supported == core.supported);
+      assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+    };
+    expect(0);
+    f.emit(paciasp);
+    f.reference(nameFirst ? name : log);
+    expect(0);
+    f.emit(paciasp);
+    f.reference(nameFirst ? log : name);
+    expect(0);
+    f.emit(paciasp);
+    f.reference("TryDisableCurrentCodec");
+    f.reference(log);
+    expect(0);
+    const auto start = f.next();
+    f.emit(paciasp);
+    f.reference(nameFirst ? name : log);
+    f.reference(nameFirst ? log : name);
+    f.reference(log);
+    expect(start);
+    // 異なる二つの関数が一致したら、任意フックだけを見送る。
+    f.emit(paciasp);
+    f.reference(name);
+    f.reference(log);
+    expect(0);
+  }
+  Fixture f;
+  f.source();
+  f.reference(name);
+  f.reference(log);
+  const auto core = f.scan();
+  assert(core.supported && !core.btaAvCoDisableCurrentCodec && !core.conflictMask);
+  Fixture shared;
+  const auto reject = shared.next();
+  shared.emit(paciasp);
+  shared.reference("avdt_scb_hdl_setconfig_rej");
+  shared.reference(name);
+  shared.reference(log);
+  const auto t = shared.scan();
+  assert(t.avdtSetconfigRej == reject && !t.btaAvCoDisableCurrentCodec && !t.conflictMask);
+}
+
 void checkAvdtScan() {
   {
     Fixture standalone;
@@ -1178,8 +1231,17 @@ void checkAvdtScan() {
     const auto responseAddress = standalone.next();
     standalone.emit(paciasp);
     standalone.reference("avdt_scb_hdl_setconfig_rsp");
+    const auto abortAddress = standalone.next();
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_snd_abort_req");
     auto core = standalone.scan();
     assert(core.avdtSetconfigRej == rejectAddress && core.avdtSetconfigRsp == responseAddress);
+    assert(core.avdtScbSndAbortReq == abortAddress);
+    assert(!core.foundMask && !core.conflictMask);
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_snd_abort_req");
+    core = standalone.scan();
+    assert(!core.avdtScbSndAbortReq && core.avdtSetconfigRej == rejectAddress && core.avdtSetconfigRsp == responseAddress);
     assert(!core.foundMask && !core.conflictMask);
     standalone.emit(paciasp);
     standalone.reference("avdt_scb_hdl_setconfig_rej");
@@ -1190,6 +1252,15 @@ void checkAvdtScan() {
     core = standalone.scan();
     assert(!core.avdtSetconfigRej && !core.avdtSetconfigRsp && !core.conflictMask);
   }
+  {
+    // 同じ関数を拒否ハンドラと ABORT 送信関数の両方に使わない。
+    Fixture shared;
+    shared.emit(paciasp);
+    shared.reference("avdt_scb_hdl_setconfig_rej");
+    shared.reference("avdt_scb_snd_abort_req");
+    const auto core = shared.scan();
+    assert(!core.avdtSetconfigRej && !core.avdtScbSndAbortReq && !core.conflictMask);
+  }
   Fixture f;
   const auto parser = f.next();
   f.emit(paciasp);
@@ -1199,6 +1270,8 @@ void checkAvdtScan() {
   const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
   assert(scan().avdtMsgPrsCfg == parser && scan().avdtMsgBldCfg == builder);
   assert(f.scan().avdtMsgPrsCfg == parser && f.scan().avdtMsgBldCfg == builder);
+  const auto collision = resolveAptxAdaptive(f.image(), {.avdtScbSndAbortReq = builder});
+  assert(collision.aptxAdConflictMask == (1u << 19));
   for (size_t i = 1; i <= 5; ++i) {
     const auto saved = f.code[start + i];
     f.code[start + i] = 0xd503201f;
@@ -1828,6 +1901,7 @@ int main() {
   assert(found.gateMask == 7 && !found.conflictMask);
   assert(both.scan().conflictMask == SinkBit);
   assert(decoder.scan().conflictMask == DecoderBit);
+  checkDisableCurrentCodec();
   checkAvdtScan();
   checkAdaptiveBounds();
   checkAdaptiveSepAndEquals();

@@ -22,11 +22,21 @@ internal object A2dpRecoveryPolicy {
 
     fun resolveCodec(
         trigger: Trigger, profile: Int, audioSystemDevice: Int, state: Int, connected: Boolean,
-        hasScheduled: Boolean, codec: Int, offloadEnabled: Int,
+        hasScheduled: Boolean, codec: Int, offloadEnabled: Int, initialOffloadFormat: Int? = null,
     ): Int? {
         if (!isConnectedOutput(profile, audioSystemDevice, state) || connected || hasScheduled) return null
-        // 設定変更では通知された形式を優先し、初回登録の失敗時は別の形式でだけ再試行する。
-        if (trigger == Trigger.CONFIG_CHANGE && codec != 0) return codec
-        return OFFLOAD_CODEC_FORMAT.takeIf { offloadEnabled == 1 && codec != OFFLOAD_CODEC_FORMAT }
+        // 再起動後はオフロードの有効化通知より先に aptX Adaptive を確認できることがある。
+        val initialOffload = initialOffloadFormat == OFFLOAD_CODEC_FORMAT
+        return when (trigger) {
+            Trigger.AVAILABILITY -> OFFLOAD_CODEC_FORMAT.takeIf {
+                codec != OFFLOAD_CODEC_FORMAT && (offloadEnabled == 1 || initialOffload)
+            }
+            Trigger.CONFIG_CHANGE -> when {
+                initialOffload -> OFFLOAD_CODEC_FORMAT
+                codec != 0 -> codec
+                offloadEnabled == 1 -> OFFLOAD_CODEC_FORMAT
+                else -> null
+            }
+        }
     }
 }

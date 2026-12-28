@@ -13,6 +13,12 @@ import org.junit.Test
 import java.lang.reflect.Executable
 import java.lang.reflect.Modifier
 
+// 内部クラス情報が除去された状態を、同じバイナリ名を持つトップレベルのクラスで再現する。
+private class `AudioDeviceBroker$BtDeviceInfo`(
+    private val mProfile: Int = 2, private val mDevice: BluetoothDevice? = null,
+    private val mState: Int = 2, private val mAudioSystemDevice: Int = 0x80,
+)
+
 class SystemAudioSymbolsTest {
     private class BtDeviceInfo(
         private val mProfile: Int, private val mDevice: BluetoothDevice? = null,
@@ -23,6 +29,19 @@ class SystemAudioSymbolsTest {
         companion object { const val mProfile = 2 }
     }
     private class OtherInfo(private val mProfile: Int)
+
+    private class StrippedInventory {
+        private val mConnectedDevices = LinkedHashMap<String, Any>()
+        private val mDevicesLock = Any()
+        private val mDeviceBroker = Broker()
+        private class InvalidBtDeviceInfo(private val mProfile: Int)
+        private fun makeA2dpDeviceAvailable(info: `AudioDeviceBroker$BtDeviceInfo`, codec: Int) = Unit
+        private fun makeA2dpDeviceAvailable(info: InvalidBtDeviceInfo, codec: Int) = Unit
+        private fun makeA2dpDeviceAvailable(info: OtherInfo, codec: Int) = Unit
+        private fun onBluetoothDeviceConfigChange(info: `AudioDeviceBroker$BtDeviceInfo`, codec: Int) = 0
+        private fun onBluetoothDeviceConfigChange(info: InvalidBtDeviceInfo, codec: Int) = 0
+        private fun onBluetoothDeviceConfigChange(info: OtherInfo, codec: Int) = 0
+    }
 
     private abstract class Inventory {
         private val mConnectedDevices = LinkedHashMap<String, Any>()
@@ -52,6 +71,21 @@ class SystemAudioSymbolsTest {
 
     private class CodecConfig(private val type: Int) {
         fun getCodecType() = type
+    }
+
+    private class TestDevice
+
+    private class CodecStatus(private val config: CodecConfig?) {
+        fun getCodecConfig() = config
+    }
+
+    private class A2dp(private val statusFor: (TestDevice) -> CodecStatus?) {
+        fun getCodecStatus(device: TestDevice) = statusFor(device)
+    }
+
+    private class HelperWithA2dp {
+        var mA2dpCodecConfig: CodecConfig? = null
+        var mA2dp: A2dp? = null
     }
 
     private class Helper(private val mIsBtOffloadEnabled: Int = 1) {
@@ -163,13 +197,15 @@ class SystemAudioSymbolsTest {
     private fun symbolsFor(
         broker: Class<*>, helper: Class<*> = Helper::class.java,
         config: Class<*> = CodecConfig::class.java, properties: Class<*> = Properties::class.java,
+        inventory: Class<*> = Inventory::class.java, device: Class<*> = BluetoothDevice::class.java,
     ) =
         SystemAudioSymbols(object : ClassLoader(javaClass.classLoader) {
             override fun loadClass(name: String): Class<*> = when (name) {
-                "com.android.server.audio.AudioDeviceInventory" -> Inventory::class.java
+                "com.android.server.audio.AudioDeviceInventory" -> inventory
                 "com.android.server.audio.AudioDeviceBroker" -> broker
                 "com.android.server.audio.BtHelper" -> helper
                 "android.bluetooth.BluetoothCodecConfig" -> config
+                "android.bluetooth.BluetoothDevice" -> device
                 "android.os.SystemProperties" -> properties
                 "com.android.server.audio.AudioDeviceBroker\$BrokerHandler" -> Broker.BrokerHandler::class.java
                 else -> super.loadClass(name)
@@ -207,6 +243,55 @@ class SystemAudioSymbolsTest {
             assertNull(binding.resolveOffloadFormat(helper))
             assertNull(binding.resolveOffloadFormat(null))
             assertNull(binding.resolveOffloadFormat(Any()))
+        } finally {
+            Properties.values.clear()
+        }
+    }
+
+    @Test fun clearedConfigReadsAdaptiveFromTheRequestedDeviceWithoutUpdatingTheCache() {
+        val candidate = symbolsFor(Broker::class.java, HelperWithA2dp::class.java, device = TestDevice::class.java)
+        val binding = requireNotNull(candidate.btHelperOffloadCodec())
+        val helper = HelperWithA2dp()
+        val device = TestDevice()
+        val requests = mutableListOf<TestDevice>()
+        helper.mA2dp = A2dp {
+            requests.add(it)
+            CodecStatus(CodecConfig(5))
+        }
+        try {
+            Properties.values["ro.bluetooth.a2dp_offload.supported"] = true
+            assertNull(binding.resolveOffloadFormat(helper))
+            assertEquals(0x200000, binding.resolveOffloadFormat(helper, device))
+            assertNull(helper.mA2dpCodecConfig)
+            helper.mA2dpCodecConfig = CodecConfig(0)
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dpCodecConfig = CodecConfig(5)
+            assertEquals(0x200000, binding.resolveOffloadFormat(helper, device))
+            assertEquals(listOf(device), requests)
+        } finally {
+            Properties.values.clear()
+        }
+    }
+
+    @Test fun unavailableStatusAndNonAdaptiveCodecsLeaveTheStockFormatUnchanged() {
+        val candidate = symbolsFor(Broker::class.java, HelperWithA2dp::class.java, device = TestDevice::class.java)
+        val binding = requireNotNull(candidate.btHelperOffloadCodec())
+        val helper = HelperWithA2dp()
+        val device = TestDevice()
+        try {
+            Properties.values["ro.bluetooth.a2dp_offload.supported"] = true
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dp = A2dp { null }
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dp = A2dp { error("Bluetooth サービスへの問い合わせに失敗") }
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dp = A2dp { CodecStatus(null) }
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dp = A2dp { CodecStatus(CodecConfig(0)) }
+            assertNull(binding.resolveOffloadFormat(helper, device))
+            helper.mA2dp = A2dp { CodecStatus(CodecConfig(5)) }
+            Properties.values["persist.bluetooth.a2dp_offload.disabled"] = true
+            assertNull(binding.resolveOffloadFormat(helper, device))
         } finally {
             Properties.values.clear()
         }
@@ -260,6 +345,15 @@ class SystemAudioSymbolsTest {
         )
         assertEquals(expected, recovery.availableMethods)
         assertTrue(symbols.deoptimizeTargets().containsAll(expected))
+    }
+
+    @Test fun strippedInnerClassNamesBindOnlyExactBtDeviceInfoOnBothPaths() {
+        val candidate = symbolsFor(Broker::class.java, inventory = StrippedInventory::class.java)
+        val info = `AudioDeviceBroker$BtDeviceInfo`::class.java
+        assertEquals("AudioDeviceBroker\$BtDeviceInfo", info.simpleName)
+        val recovery = requireNotNull(candidate.a2dpRecovery())
+        assertEquals(listOf(info), recovery.availableMethods.map { it.parameterTypes.first() })
+        assertEquals(listOf(info), candidate.configChanges().map { it.first.parameterTypes.first() })
     }
 
     @Test fun missingRecoveryMembersLeaveConfigChangeBindingsAvailable() {

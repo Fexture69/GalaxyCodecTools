@@ -34,8 +34,12 @@ enum ScanBit : uint32_t {
 
 struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
-  // 診断専用。未検出でも本体の判定には影響させない。
+  // AVDTP の任意フック。未検出でも本体の判定には影響させない。
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
+  // 拒否時の相手 SEP 解放用。フックせず直接呼び出す。
+  Address avdtScbSndAbortReq{};
+  // Samsung のフォールバック直前に同じ構成で再試行するための任意フック。
+  Address btaAvCoDisableCurrentCodec{};
   // SBC XQ の任意フック。送信側の構造体を特定できた場合だけ設定を書き換える。
   Address sbcSetCodecConfig{};
   uint32_t sbcOtaCodecConfigOff{}, sbcIsSourceOff{};

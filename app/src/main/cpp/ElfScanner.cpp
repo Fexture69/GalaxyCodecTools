@@ -951,7 +951,7 @@ struct SbcScan {
 
 Targets resolve(const Image &image) {
   SbcScan sbc{};
-  Candidate parser{}, builder{}, rejection{}, response{};
+  Candidate parser{}, builder{}, rejection{}, response{}, abortReq{}, disableCurrentCodec{};
   Candidate preferredMatch{};
   PropertyCalls voice{}, extension{};
   Targets result{};
@@ -964,11 +964,13 @@ Targets resolve(const Image &image) {
       break;
     Address start = 0;
     bool hasMatchName = false, hasMatchLog = false;
+    bool hasDisableName = false, hasDisableLog = false;
     unsigned mask = 0;
     for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
       if (isPrologue(segment, pc)) {
         start = pc;
         hasMatchName = hasMatchLog = false;
+        hasDisableName = hasDisableLog = false;
         mask = 0;
       }
       Address addPc{};
@@ -984,7 +986,11 @@ Targets resolve(const Image &image) {
         if (label == "avdt_msg_prs_cfg") parser.record(start);
         if (label == "avdt_scb_hdl_setconfig_rej") rejection.record(start);
         if (label == "avdt_scb_hdl_setconfig_rsp") response.record(start);
+        if (label == "avdt_scb_snd_abort_req") abortReq.record(start);
         // 同一関数内の名前と診断文を順不同で照合し、必須マスクとは独立に候補を絞る。
+        if (label == "DisableCurrentCodec") hasDisableName = true;
+        if (label.find("current codec") != std::string_view::npos) hasDisableLog = true;
+        if (hasDisableName && hasDisableLog) disableCurrentCodec.record(start);
         if (label == "IsAseConfigMatchedWithPreferredRequirements") hasMatchName = true;
         if (label.find("Channel count not supported") != std::string_view::npos ||
             label.find("Ase cfg: Octets per frame={}") != std::string_view::npos ||
@@ -1079,7 +1085,7 @@ Targets resolve(const Image &image) {
   const auto optional = [&](const Candidate &candidate) -> Address {
     const auto target = candidate.unique();
     if (!target) return 0;
-    for (auto other : {&parser, &builder, &rejection, &response})
+    for (auto other : {&parser, &builder, &rejection, &response, &abortReq})
       if (&candidate != other && other->value == target) return 0;
     for (auto reserved : {result.supported, result.create, result.update, result.getInterface,
                           result.sinkSupported, result.getDecoder, result.aacSinkCtor, result.aacSinkAlloc})
@@ -1090,6 +1096,7 @@ Targets resolve(const Image &image) {
   result.avdtMsgBldCfg = optional(builder);
   result.avdtSetconfigRej = optional(rejection);
   result.avdtSetconfigRsp = optional(response);
+  result.avdtScbSndAbortReq = optional(abortReq);
   result.leAudioPreferredMatch = optional(preferredMatch);
   resolveLeAudioPreferredMatch(image, result);
   const auto propertyTarget = [&](const PropertyCalls &calls) -> Address {
@@ -1111,12 +1118,15 @@ Targets resolve(const Image &image) {
   if (encoding != result.leAudioContextOverride) result.leAudioEncodingMetadata = encoding;
   sbc.findSbcSetCodecConfig(image, result);
   sbc.findSbcEncoderInit(image, result);
-  const auto sbcTarget = [&](Address address) {
+  const auto mediaTarget = [&](Address address) {
     if (address == result.leAudioContextOverride || address == result.leAudioEncodingMetadata) return Address{};
     return contextTarget(address);
   };
-  result.sbcSetCodecConfig = sbcTarget(result.sbcSetCodecConfig);
-  result.sbcEncoderInit = sbcTarget(result.sbcEncoderInit);
+  result.sbcSetCodecConfig = mediaTarget(result.sbcSetCodecConfig);
+  result.sbcEncoderInit = mediaTarget(result.sbcEncoderInit);
+  const auto disable = mediaTarget(disableCurrentCodec.unique());
+  if (disable != result.sbcSetCodecConfig && disable != result.sbcEncoderInit)
+    result.btaAvCoDisableCurrentCodec = disable;
   if (result.sbcSetCodecConfig == result.sbcEncoderInit) result.sbcSetCodecConfig = result.sbcEncoderInit = 0;
   if (!result.sbcSetCodecConfig) result.sbcOtaCodecConfigOff = result.sbcIsSourceOff = 0;
   return result;
@@ -1736,7 +1746,8 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   }
   const auto reserved = [&](Address target) {
     for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
-                   core.getDecoder, core.aacSinkCtor, out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
+                   core.getDecoder, core.aacSinkCtor, core.avdtScbSndAbortReq, core.btaAvCoDisableCurrentCodec,
+                   out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
       if (p == target) return true;
     return false;
   };

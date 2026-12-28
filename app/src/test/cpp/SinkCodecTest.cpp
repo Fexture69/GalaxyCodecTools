@@ -431,8 +431,10 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   uint8_t rx[44]{7}, tx[512]{}, elem{};
   const auto caps = buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, true);
   std::memcpy(rx + 1, caps.data(), caps.size());
+  // 受信する相手の対応レートは、この端末の QHS 設定に依存しない。
+  rx[10] = 0xf0;
   rx[20] = 0x87;
-  uint8_t error[]{0xc1, 7, 3, 4, 5};
+  uint8_t error[]{0xc1, 7, 3, 4, 3};
   for (bool active : {false, true}) {
     unlockAptxAdaptive = active;
     auto end = tx;
@@ -459,7 +461,7 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   const auto raw = status.find("aptx_ad_tx_raw=") + std::strlen("aptx_ad_tx_raw=");
   assert(status.find(';', raw) - raw == 86);
   assert(status.find("avdt_rej_hits=3;avdt_rsp_hits=2;avdt_last_rej_err=0xc1;avdt_last_rej_param=0x7;"
-                     "avdt_last_rej_label=3;avdt_last_rej_seid=4;avdt_last_rej_sig=5;") != status.npos);
+                     "avdt_last_rej_label=3;avdt_last_rej_seid=4;avdt_last_rej_sig=3;") != status.npos);
   originalAvdtBld = [](uint8_t **p, const void *cfg) {
     const auto info = static_cast<Info>(cfg);
     *(*p)++ = 7;
@@ -519,24 +521,173 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   assert(std::count(lines.begin(), lines.end(), '\n') == 23);
 }
 
+void checkAdaptiveDisableCurrentCodec(const AdaptiveInfo &info) {
+  resetAptxAdaptiveNegotiation();
+  static int owner{}, peer{}, delegated{};
+  static uint8_t sep{};
+  originalDisableCurrentCodec = [](void *self, const void *address, uint8_t *codec, uint8_t *index) {
+    assert(self == &owner && address == &peer && index == &sep);
+    ++delegated;
+    *index = 8;
+    if (codec) codec[0] = 9;
+    return codec == nullptr;
+  };
+  auto invoke = [](uint8_t *codec) {
+    sep = 10;
+    return btaAvCoDisableCurrentCodecHook(&owner, &peer, codec, &sep);
+  };
+  auto expectStock = [&] {
+    auto copy = info;
+    const auto before = delegated;
+    assert(!invoke(copy.data()) && delegated == before + 1 && copy[0] == 9 && sep == 8);
+  };
+  auto expectRetry = [&] {
+    auto copy = info;
+    const auto before = delegated;
+    assert(invoke(copy.data()) && delegated == before && copy == info && sep == 10);
+  };
+  uint8_t tx[512]{};
+  auto end = tx;
+  avdtMsgBldCfgHook(&end, info.data());
+  assert(currentCodec().adaptive());
+  const uint8_t busy[]{0x13, 1, 4, 10, 3}, resource[]{0x81, 1, 4, 10, 3};
+  const uint8_t openRejected[]{0x31, 0, 5, 10, 6}, unsupported[]{0xc1, 7, 6, 10, 9};
+  expectStock();
+  // OPEN 拒否の直後は同じ SEP への即時再試行を要求しない。
+  avdtSetconfigRspHook(nullptr, nullptr);
+  avdtSetconfigRejHook(nullptr, openRejected);
+  expectStock();
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  avdtSetconfigRejHook(nullptr, busy);
+  // 無効時や別のコーデックの呼び出しでは、一時拒否を消費しない。
+  unlockAptxAdaptive = false;
+  expectStock();
+  unlockAptxAdaptive = true;
+  auto classic = buildAptxLlLegacyAptxInfo(0x12);
+  assert(!invoke(classic.data()) && sep == 8);
+  assert(invoke(nullptr) && sep == 8);
+  expectRetry();
+  expectStock();
+  avdtSetconfigRejHook(nullptr, resource);
+  avdtSetconfigRspHook(nullptr, nullptr);
+  expectStock();
+  for (int i = 0; i < 2; ++i) {
+    avdtSetconfigRspHook(nullptr, nullptr);
+    avdtSetconfigRejHook(nullptr, busy);
+    expectRetry();
+  }
+  avdtSetconfigRspHook(nullptr, nullptr);
+  avdtSetconfigRejHook(nullptr, busy);
+  expectStock();
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  avdtSetconfigRejHook(nullptr, resource);
+  expectStock();
+  assert(adaptiveDiagSnapshot().compatLevel == 1);
+  readStatus();
+  assert(status.find(";aptx_ad_rej_retry_hits=3;") != status.npos);
+  assert(std::strstr(nativeEvents.read().data(), "AD_REJ_RETRY count=3 err=13/01 sig=3"));
+  resetAptxAdaptiveNegotiation();
+  avdtSetconfigRejHook(nullptr, unsupported);
+  expectStock();
+  assert(adaptiveDiagSnapshot().compatLevel == 1);
+  resetAptxAdaptiveNegotiation();
+  originalDisableCurrentCodec = nullptr;
+}
+
+void checkPeerSepAbortOrder() {
+  struct Stream {
+    unsigned peerSeid{10}, abortSeid{}, delegated{};
+  };
+  const auto original = originalAvdtRej.load();
+  const auto previousCodec = lastTxCodec.load();
+  avdtScbSndAbort = [](void *scb, void *data) {
+    assert(scb && !data);
+    auto &stream = *static_cast<Stream *>(scb);
+    assert(!stream.delegated && !stream.abortSeid);
+    stream.abortSeid = stream.peerSeid;
+  };
+  originalAvdtRej = [](void *scb, Info) {
+    if (!scb) return;
+    auto &stream = *static_cast<Stream *>(scb);
+    ++stream.delegated;
+    stream.peerSeid = 0;
+  };
+  const uint8_t open[]{0x31, 0, 1, 10, 6}, busy[]{0x13, 1, 2, 10, 3};
+  const auto reject = [](Info data, bool expectAbort) {
+    Stream stream{};
+    const auto hits = avdtRejAbortHits.load();
+    avdtSetconfigRejHook(&stream, data);
+    assert(stream.delegated == 1 && !stream.peerSeid);
+    assert(stream.abortSeid == (expectAbort ? 10u : 0u) && avdtRejAbortHits == hits + expectAbort);
+  };
+  lastTxCodec = 0;
+  reject(open, true);
+  assert(std::strstr(nativeEvents.read().data(), "AVDT_ABORT_REJ err=31 sig=6 tx=SBC"));
+  reject(busy, false);
+  reject(nullptr, false);
+  avdtSetconfigRejHook(nullptr, open);
+  masterEnabled = false;
+  reject(open, false);
+  masterEnabled = true;
+  lastTxCodec = vendorCodec(0xd7, 0xad);
+  reject(open, true);
+  assert(!consumeAptxAdaptiveTransientRetry());
+  reject(busy, false);
+  reject(busy, false);
+  readStatus();
+  assert(status.find(";avdt_rej_abort_hits=2;") != status.npos);
+  assert(std::strstr(nativeEvents.read().data(), "AVDT_ABORT_REJ err=31 sig=6 tx=aptX-AD"));
+  assert(!std::strstr(nativeEvents.read().data(), "AVDT_ABORT_REJ err=13 sig=3"));
+  avdtScbSndAbort = nullptr;
+  reject(open, false);
+  originalAvdtRej = original;
+  lastTxCodec = previousCodec;
+  resetAptxAdaptiveNegotiation();
+}
+
 void checkCoreDiagnostics() {
   ready = unlockAptxAdaptive = aptxAdReady = false;
   originalAvdtPrs = nullptr;
   originalAvdtBld = nullptr;
   originalAvdtRej = originalAvdtRsp = nullptr;
   targets = {.supported = 1, .avdtMsgPrsCfg = 2, .avdtMsgBldCfg = 3,
-             .avdtSetconfigRej = 4, .avdtSetconfigRsp = 5};
+             .avdtSetconfigRej = 4, .avdtSetconfigRsp = 5, .avdtScbSndAbortReq = 7, .btaAvCoDisableCurrentCodec = 6};
   static int calls{};
+  static bool failDisable = true;
   installHook = [](void *entry, void *hook, void **backup) {
     ++calls;
     assert(reinterpret_cast<Address>(entry) == Address(calls));
     if (calls == 4) assert(hook == reinterpret_cast<void *>(avdtSetconfigRejHook));
     if (calls == 5) assert(hook == reinterpret_cast<void *>(avdtSetconfigRspHook));
+    if (calls == 6) {
+      assert(hook == reinterpret_cast<void *>(btaAvCoDisableCurrentCodecHook));
+      if (failDisable) return -7;
+    }
     *backup = reinterpret_cast<void *>(stockSupport);
     return 0;
   };
   installTargets();
-  assert(ready && calls == 5 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
+  assert(ready && calls == 6 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
+  assert(!originalDisableCurrentCodec && !coreFailRc);
+  assert(reinterpret_cast<Address>(avdtScbSndAbort.load()) == 7);
+  image.baseAddress = 1;
+  readStatus();
+  assert(status.find(";rva_avdt_abort=0x6;") != status.npos);
+  const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure;
+  configure(nullptr, nullptr, false, true, true, true, false, 4501, false);
+  assert(!avdtScbSndAbort);
+  configure(nullptr, nullptr, true, true, true, true, false, 4501, false);
+  assert(reinterpret_cast<Address>(avdtScbSndAbort.load()) == 7 && calls == 6);
+  calls = 0;
+  failDisable = false;
+  targets.avdtScbSndAbortReq = 0;
+  originalAvdtPrs = nullptr;
+  originalAvdtBld = nullptr;
+  originalAvdtRej = originalAvdtRsp = nullptr;
+  installTargets();
+  assert(ready && calls == 6 && originalDisableCurrentCodec && !avdtScbSndAbort);
+  readStatus();
+  assert(status.find(";rva_disable_codec=0x5;") != status.npos);
 }
 
 // Override の並びは録音入力、再生出力の順。会話以外の用途はそのまま残す。
@@ -1249,6 +1400,8 @@ void checkAdaptiveHooks() {
   checkPlaybackHooks();
   checkLdacFallback();
   checkAvdtDelegation(info);
+  checkAdaptiveDisableCurrentCodec(info);
+  checkPeerSepAbortOrder();
   for (int flag : {1, 8}) {
     std::memset(hal, 0, sizeof(hal));
     config[0x28] = flag;

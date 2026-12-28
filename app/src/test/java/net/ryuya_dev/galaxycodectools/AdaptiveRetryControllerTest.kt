@@ -2,6 +2,7 @@ package net.ryuya_dev.galaxycodectools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,6 +23,58 @@ class AdaptiveRetryControllerTest {
 
     private var now = 0L
     private val controller = AdaptiveRetryController(clockMs = { now })
+
+    @Test fun readsOnlyCompleteAdaptiveCounters() {
+        val status = "state=installed;avdt_rej_hits=42;avdt_rsp_hits=71;aptx_ad_compat_level=1;" +
+            "aptx_ad_rej_retry_hits=3;aptx_ad_avdt_rej_hits=4000000000;"
+        assertEquals(AdaptiveCounters(4_000_000_000L, 1, 5_000_000_000L),
+            adaptiveCounters(status + "aptx_ad_avdt_rsp_hits=5000000000;"))
+        assertEquals(AdaptiveCounters(2, 0, 3),
+            adaptiveCounters("aptx_ad_avdt_rej_hits=2;aptx_ad_compat_level=0;aptx_ad_avdt_rsp_hits=3"))
+        assertNull(adaptiveCounters(status))
+        assertNull(adaptiveCounters(status + "other_aptx_ad_avdt_rsp_hits=10"))
+        assertNull(adaptiveCounters(status + "aptx_ad_avdt_rsp_hits=invalid"))
+        assertNull(adaptiveCounters("state=installed;aptx_ad_avdt_rsp_hits=1"))
+    }
+
+    @Test fun optimisticSelectionKeepsRequestUntilFallbackOrResponse() {
+        assertFalse(controller.hasPending)
+        controller.recordRequest(5, 4, 0, 8)
+        now = 8
+        assertFalse(controller.shouldRetry(5, 4, 0, 8))
+        assertTrue(controller.hasPending)
+        now = 460
+        // 一時拒否だけでは Java から再送しない。互換レベルが上がってから再送する。
+        assertFalse(controller.shouldRetry(2, 7, 0, 8))
+        assertTrue(controller.shouldRetry(2, 8, 1, 8))
+        assertFalse(controller.shouldRetry(5, 8, 1, 8))
+        assertEquals(1, controller.attempt)
+        assertTrue(controller.hasPending)
+        assertFalse(controller.shouldRetry(5, 8, 1, 9))
+        assertFalse(controller.hasPending)
+        assertEquals(0, controller.attempt)
+        assertFalse(controller.shouldRetry(2, 9, 2, 9))
+    }
+
+    @Test fun retriesUseTheLatestResponseBaseline() {
+        controller.recordRequest(5, 0, 0, 3)
+        assertTrue(controller.shouldRetry(2, 1, 1, 4))
+        assertFalse(controller.shouldRetry(5, 1, 1, 4))
+        assertTrue(controller.hasPending)
+        assertTrue(controller.shouldRetry(2, 2, 2, 4))
+        assertFalse(controller.shouldRetry(5, 2, 2))
+        assertEquals(2, controller.attempt)
+        assertFalse(controller.shouldRetry(2, 3, 3, 4))
+    }
+
+    @Test fun responseCounterRollbackCancelsEvenBeforeFallback() {
+        for (current in listOf(5, 2, null)) {
+            controller.recordRequest(5, 1, 0, 7)
+            assertFalse(controller.shouldRetry(current, 2, 1, 6))
+            assertFalse(controller.hasPending)
+            assertFalse(controller.shouldRetry(2, 2, 1, 7))
+        }
+    }
 
     @Test fun requiresBothCountersAndConfirmedFallback() {
         assertFalse(controller.shouldRetry(1, 1, 1))
@@ -74,18 +127,22 @@ class AdaptiveRetryControllerTest {
     @Test fun successOrNewCodecCancelsTheRequest() {
         controller.recordRequest(5, 0, 0)
         assertTrue(controller.shouldRetry(4, 1, 1))
-        assertFalse(controller.shouldRetry(5, 1, 1))
+        assertFalse(controller.shouldRetry(5, 1, 1, 1))
+        assertFalse(controller.hasPending)
         assertEquals(0, controller.attempt)
         assertFalse(controller.shouldRetry(4, 2, 2))
         controller.recordRequest(5, 1, 1)
         assertTrue(controller.shouldRetry(4, 2, 2))
         controller.recordRequest(3, 2, 2)
+        assertFalse(controller.hasPending)
         assertEquals(0, controller.attempt)
         assertFalse(controller.shouldRetry(3, 3, 3))
     }
 
     @Test fun expiresAfterThreeSecondsAndCancelsOnPeerChange() {
         controller.recordRequest(5, 0, 0)
+        now = 2_999
+        assertFalse(controller.shouldRetry(5, 0, 0))
         now = 3_001
         assertFalse(controller.shouldRetry(0, 1, 1))
         controller.recordRequest(5, 1, 1)
