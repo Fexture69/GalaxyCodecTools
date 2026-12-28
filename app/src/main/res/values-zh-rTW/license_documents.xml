@@ -1,0 +1,4 @@
+<resources>
+    <string name="license_documents_title">授權條款與致謝</string>
+    <string name="license_cannot_read">無法開啟此項目。</string>
+</resources>

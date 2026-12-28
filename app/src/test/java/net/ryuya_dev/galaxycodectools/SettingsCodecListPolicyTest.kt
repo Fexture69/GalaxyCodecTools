@@ -21,9 +21,38 @@ class SettingsCodecListPolicyTest {
     ) = SettingsCodecListPolicy.buildPlan(local, selectable, active, hd, connected, suffix)
 
     @Test fun unsupportedSuffixUsesSettingsLanguageAndFallsBackToEnglish() {
-        for ((language, expected) in listOf("ja" to "（非対応）", "zh" to "（不支持）", "ko" to "(미지원)",
-            "en" to "(Unsupported)", "fr" to "(Unsupported)", null to "(Unsupported)")) {
+        val cases = listOf(
+            "ja" to "（非対応）",
+            "ja-JP" to "（非対応）",
+            "zh" to "（不支持）",
+            "zh-CN" to "（不支持）",
+            "zh-Hans" to "（不支持）",
+            "zh-TW" to "（不支援）",
+            "zh-Hant" to "（不支援）",
+            "zh-Hant-TW" to "（不支援）",
+            "zh-HK" to "（不支援）",
+            "zh_TW" to "（不支援）",
+            "ko" to "(미지원)",
+            "ko-KR" to "(미지원)",
+            "ru" to "(Не поддерживается)",
+            "ru-RU" to "(Не поддерживается)",
+            "pt" to "(Não compatível)",
+            "pt-BR" to "(Não compatível)",
+            "in" to "(Tidak didukung)",
+            "id" to "(Tidak didukung)",
+            "id-ID" to "(Tidak didukung)",
+            "tr" to "(Desteklenmiyor)",
+            "tr-TR" to "(Desteklenmiyor)",
+            "es" to "(No compatible)",
+            "es-ES" to "(No compatible)",
+            "en" to "(Unsupported)",
+            "fr" to "(Unsupported)",
+            "" to "(Unsupported)",
+            null to "(Unsupported)",
+        )
+        for ((language, expected) in cases) {
             val suffix = SettingsCodecListPolicy.unsupportedSuffix(language)
+            assertEquals("language=$language", expected, suffix)
             val result = plan(selectable = setOf(0L), suffix = suffix)
             assertEquals("SBC", result.entries[0])
             assertEquals("AAC $expected", result.entries[1])

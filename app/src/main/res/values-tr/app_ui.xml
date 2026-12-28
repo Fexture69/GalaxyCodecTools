@@ -1,0 +1,15 @@
+<resources>
+    <string name="material_you_summary">Uygulama renklerini duvar kağıdınızla eşleştirin (kapalıyken varsayılan mavi tema kullanılır)</string>
+    <string name="material_you_unavailable">Bu cihazda desteklenmiyor; varsayılan mavi tema kullanılıyor</string>
+    <string name="catalog_summary">%2$d kaynak · %1$d kitaplık</string>
+    <string name="catalog_libraries">Açık kaynak kitaplıkları</string>
+    <string name="catalog_credits">Katkıda bulunanlar ve kaynaklar</string>
+    <string name="credit_badge">Kaynak</string>
+    <string name="credit_emilytsum_note">Shizuka / shizuka-galaxy\nBT NVM değişimi için kaynak alındı</string>
+    <string name="credit_emilytsum_body">EmilyTsum\'a teşekkürler — BT NVM değişim yöntemi için bu depoların referans alınması QHS desteğini mümkün kıldı.\n\nhttps://github.com/EmilyTsum/Shizuka\nhttps://github.com/EmilyTsum/shizuka-galaxy</string>
+    <string name="credit_lukemarshburn_note">Shizuka (çatal)\nGalaxy S26 Ultra BT NVM değişimi</string>
+    <string name="credit_lukemarshburn_body">lukemarshburn\'a teşekkürler — Galaxy S26 Ultra\'da BT NVM değişim yöntemi için bu deponun referans alınması QHS desteğini mümkün kıldı.\n\nhttps://github.com/lukemarshburn/Shizuka</string>
+    <string name="catalog_search">Kaynak ve kitaplık ara</string>
+    <string name="catalog_empty">Eşleşen kayıt yok</string>
+    <string name="catalog_copied">Kopyalandı</string>
+</resources>

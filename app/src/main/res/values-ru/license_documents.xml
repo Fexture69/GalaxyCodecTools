@@ -1,0 +1,4 @@
+<resources>
+    <string name="license_documents_title">Лицензии и благодарности</string>
+    <string name="license_cannot_read">Не удалось открыть эту запись.</string>
+</resources>

@@ -172,7 +172,8 @@ internal class SettingsCodecDialogHooks(
             .mapNotNull { CodecCompat.option(it, adaptive, aptxLl)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
         val ui = symbols.uiContext(pref) ?: context
-        val language = ui.resources.configuration.locales[0]?.language
+        // 繁体字中国語（zh-TW / zh-Hant）と簡体字中国語（zh-CN）を区別できるよう言語タグ全体を渡す。
+        val language = ui.resources.configuration.locales[0]?.toLanguageTag()
         val plan = SettingsCodecListPolicy.buildPlan(
             localCodecs = local + supported.filterNot { (id, _) ->
                 !aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL

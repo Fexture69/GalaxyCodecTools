@@ -1,0 +1,4 @@
+<resources>
+    <string name="license_documents_title">Lisanslar ve katkıda bulunanlar</string>
+    <string name="license_cannot_read">Bu kayıt açılamadı.</string>
+</resources>

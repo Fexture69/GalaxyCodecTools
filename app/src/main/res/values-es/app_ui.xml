@@ -1,0 +1,15 @@
+<resources>
+    <string name="material_you_summary">Adapta los colores de la app al fondo de pantalla (usa el tema azul predeterminado si está desactivado)</string>
+    <string name="material_you_unavailable">No compatible en este dispositivo; se usa el tema azul predeterminado</string>
+    <string name="catalog_summary">%2$d referencias · %1$d bibliotecas</string>
+    <string name="catalog_libraries">Bibliotecas de código abierto</string>
+    <string name="catalog_credits">Créditos y referencias</string>
+    <string name="credit_badge">Referencia</string>
+    <string name="credit_emilytsum_note">Shizuka / shizuka-galaxy\nReferencia para el reemplazo de BT NVM</string>
+    <string name="credit_emilytsum_body">Gracias a EmilyTsum: consultar estos repositorios sobre cómo reemplazar BT NVM hizo posible la compatibilidad con QHS.\n\nhttps://github.com/EmilyTsum/Shizuka\nhttps://github.com/EmilyTsum/shizuka-galaxy</string>
+    <string name="credit_lukemarshburn_note">Shizuka (fork)\nReemplazo de BT NVM en Galaxy S26 Ultra</string>
+    <string name="credit_lukemarshburn_body">Gracias a lukemarshburn: consultar este repositorio sobre cómo reemplazar BT NVM en Galaxy S26 Ultra hizo posible la compatibilidad con QHS.\n\nhttps://github.com/lukemarshburn/Shizuka</string>
+    <string name="catalog_search">Buscar referencias y bibliotecas</string>
+    <string name="catalog_empty">No hay entradas coincidentes</string>
+    <string name="catalog_copied">Copiado</string>
+</resources>

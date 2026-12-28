@@ -38,11 +38,26 @@ internal object SettingsCodecListPolicy {
 
     fun legacyOption(index: Int) = legacy[index]
 
-    fun unsupportedSuffix(language: String?) = when (language) {
-        "ja" -> "（非対応）"
-        "zh" -> "（不支持）"
-        "ko" -> "(미지원)"
-        else -> "(Unsupported)"
+    // 設定画面のロケール表記（言語コード単体・BCP 47 タグの両方）から「非対応」接尾辞を返す。
+    fun unsupportedSuffix(language: String?): String {
+        val normalized = language?.trim()?.replace('_', '-')?.lowercase() ?: return "(Unsupported)"
+        val parts = normalized.split('-').filter { it.isNotEmpty() }
+        val primary = parts.firstOrNull() ?: return "(Unsupported)"
+        return when (primary) {
+            "ja" -> "（非対応）"
+            "zh" -> if (parts.any { it == "hant" || it == "tw" || it == "hk" || it == "mo" }) {
+                "（不支援）"
+            } else {
+                "（不支持）"
+            }
+            "ko" -> "(미지원)"
+            "ru" -> "(Не поддерживается)"
+            "pt" -> "(Não compatível)"
+            "in", "id" -> "(Tidak didukung)"
+            "tr" -> "(Desteklenmiyor)"
+            "es" -> "(No compatible)"
+            else -> "(Unsupported)"
+        }
     }
 
     // LDAC の既知の表現だけを同一視し、ベンダー独自の上位ビットは残す。
