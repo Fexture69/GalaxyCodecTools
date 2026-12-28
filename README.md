@@ -1,31 +1,42 @@
 # Galaxy Codec Tools
 
-日本語 · [English](README.en.md)
+**日本語** | [English](README.en.md) | [한국어](docs/README.ko.md) | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-TW.md) | [Русский](docs/README.ru.md) | [Português (BR)](docs/README.pt-BR.md) | [Bahasa Indonesia](docs/README.id.md) | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md)
 
-**最新版 `v0.3.29`**
+**最新版 `v0.3.39`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
-**aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
+**aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus / SBC XQ** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
 
 ---
 
 ## できること
 
 - **制限されている送信コーデックを解放**: `aptX HD` / `LHDC v5` / `Opus` を有効にし、純正の `SBC / AAC / aptX / LDAC / SSC` とあわせて利用可能にします。
+- **LHDC v5 拡張（Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択）**:
+  - Android 17 / One UI 9 環境の Samsung 内蔵 LHDC v5 エンコーダーで発生する再生不能・異常終了に対し、ARM64 命令パターン検証に基づく安全なランタイムパッチ（オーバーフロー検査・SEH コーデック設定・デュアルオーディオキュー補正）を自動適用します。
+  - 設定画面から **自動（Auto） / 500 kbps / 900 kbps / 1000 kbps** のビットレートを選択できます（接続先の制限により実効値が下回る場合があります）。
+- **SBC XQ 拡張（Dual Channel・最大 EDR 3M 上限）**:
+  - Dual Channel 対応機器向けに、標準 SBC（最大 328 kbps）を大幅に上回る **44.1 kHz 最大 618 kbps（bitpool 53）／48 kHz 最大 648 kbps（bitpool 51）** まで拡張します。
+  - モードは **オフ / 自動（推奨：EDR 3M 上限内で最大 bitpool を選択）/ EDR 3M・上限優先（618 / 648 kbps）/ EDR 3M・安定優先（552 / 600 kbps、bitpool 47）/ EDR 2M・安定優先（453 / 492 kbps、bitpool 38）** から選択できます。
+  - **標準（AOSP ソフトウェア）と Samsung オフロードエンコーダーの切替**: Samsung の ADSP は SBC では Joint Stereo と Mono のみに対応するため、SBC XQ を有効にすると SBC だけが AOSP ソフトウェアエンコーダーに切り替わり、他のコーデックの ADSP オフロード設定は維持されます。Companion の Bluetooth Audio HAL パッチによる **Dual Channel（CH モード）・サンプルレート（44.1 / 48 kHz）の制限解放**にも対応しています。接続先が非対応・bitpool 不足・拒否した場合は標準 SBC へ自動フォールバックします。
 - **aptX Adaptive / aptX Lossless（実験的）に対応**: 内蔵モジュール（Companion）を導入すると、Snapdragon ADSP を使った **aptX Adaptive（44.1 / 48 / 96 kHz）** と **aptX Lossless（QHS・44.1 kHz）** に対応します。
-- **SBC XQ（初期設定オフ）** は Dual Channel 対応機器で使えます。Samsung の ADSP は SBC では Joint Stereo と Mono のみに対応するため、SBC XQ を有効にすると SBC だけが AOSP のソフトウェアエンコードに切り替わります。他のコーデックのオフロード設定は変わりません。「再生チューニング」で「自動」を選び、案内が出たら Bluetooth プロセスを再起動してください。44.1 / 48 kHz で最大 618 / 648 kbps に対応します。接続先が非対応の場合や設定を拒否した場合は標準 SBC に戻ります。
+- **QHS / aptX Adaptive 安定化＆接続復旧**:
+  - Samsung の A2DP 構成応答監視とリトライ制御により、aptX Adaptive の AVDTP ネゴシエーション失敗からの自動復旧や、QHS 有効状態の正確な同期を行います。
+  - **マルチポイント接続・端末再起動後の初回接続・SBC XQ 切替時のスピーカーフォールバック復旧**: A2DP 出力登録に失敗して端末スピーカーへフォールバックする現象を検知し、自動で Bluetooth 出力へ復旧します。
+  - **Bluetooth プロセス再起動機能＆同期バナー**: 設定と Bluetooth 側の状態差（SBC エンコーダー経路変更や一部フック未反映など）を検知すると同期バナーを表示し、アプリ内から Bluetooth プロセス（`com.android.bluetooth`）をワンタップで再起動できます（root 権限使用）。
 - **ADSP ハードウェアオフロード拡張**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。
 - **コーデック優先度・低遅延モードの調整**: 「高音質優先」「低遅延優先」「カスタム順序」の切り替えや、低遅延モード（LL / ULL・実験的）の設定ができます。
-- **サンプルレート（kHz）の高速切替**では、`system_server` のフックが A2DP の設定変更時に余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
+- **サンプルレート（kHz）の高速切替**: `system_server` のイベント駆動フック（アイドル起床ゼロ）が A2DP 設定変更時の余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
 - **LE Audio の拡張（実験的）**: 他社製デュアルモードイヤホン（Bluetooth Classic ＋ LE Audio）に対する Samsung の LE Audio 制限を解除し、再ペアリングせずにワンタップで再検出・接続できます。
   - **再生プロファイル**: 2-ASE ステレオ機器を含む対応イヤホンで「高音質優先」（155B 構成など）と「低遅延優先」（7.5 ms フレーム＋ゲームモード）を選べます。切替時は VCP で一時ミュートし、ポップノイズを抑えます。
   - **Auracast**: 48 kHz の高音質ブロードキャストを優先します。BASS アシスタントの制限を解除し、他社製の対応イヤホンで受信する配信をスマホから選べるようにします。
   - **ベンダー拡張（実験的・オプトイン）**: `aptX Adaptive LE` / `aptX Lite` の拡張を有効にできます。利用には端末とイヤホンの両方の対応が必要です。
 - **HFP 高音質通話（32 kHz SWB）**: 対応イヤホンで `HFP LC3-SWB` と `aptX Voice`（Qualcomm SWB）を解放します。
-- **通話・マイク制御（オプトイン）**
-  - **アプリ通話（VoIP）の高音質維持**: Discord・LINE の通話やゲームのボイスチャット中も、通話用コーデックへの切替を抑え、イヤホンでの高音質再生を維持します。出力には Bluetooth Classic（A2DP）または LE Audio（48 kHz）、入力にはスマホの内蔵マイクを使います。通常の電話（キャリア通話・着信）や有線・USB ヘッドセットの使用時は自動で純正動作に戻ります。
+- **通話・マイク制御（オプトイン）**:
+  - **アプリ通話（VoIP）の高音質維持**: Discord・LINE の通話やゲームのボイスチャット（Telecom 連携／再生開始前 VoIP アプリ含む）中も、通話用コーデックへの切替やスピーカーフォールバックを抑え、イヤホンでの高音質再生を維持します。出力には Bluetooth Classic（A2DP）または LE Audio（48 kHz）、入力にはスマホの内蔵マイクを使います。通常の電話（キャリア通話・着信）や有線・USB ヘッドセットの使用時は自動で純正動作に戻ります。
   - **Bluetooth イヤホンのマイク無効化**: 録音・音声認識・VoIP などでイヤホンのマイク入力を無効にし、スマホの内蔵マイクを優先します。有線・USB マイクや通常の電話には影響しません。
 - **Galaxy を Bluetooth オーディオ受信機（A2DP Sink）化**: イヤホン送信機能を残したまま、iPhone・Mac・他 Android 端末から **AAC / SBC / Opus** で音声を受信できます。
+- **全 10 言語対応**: アプリ UI は日本語・英語・韓国語・簡体字中国語・繁体字中国語・ロシア語・ポルトガル語（ブラジル）・インドネシア語・トルコ語・スペイン語の全 10 言語に対応し、Android 13 以降の OS アプリ別言語設定に対応します。開発者向けオプションの「Bluetooth オーディオコーデック」一覧フックにおける非対応接尾辞表示も全 10 言語に対応しています。
 - **アプリ内で状態を確認**: 「対応一覧」タブで各コーデックの対応状況を確認でき、「診断」タブではフック状態や **ADSP ライブ計測（QHS・Bluetooth レベル・エンコーダーレベル／Lossless 到達状態）** を確認できます。
 
 ---
@@ -39,10 +50,11 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 | **aptX Lossless** | ✅ | — | 専用 | Companion ＋ QHS オン（要再起動） | **44.1 kHz 専用**。5/6 GHz Wi-Fi（または Wi-Fi オフ）と対応イヤホンが必要 |
 | **aptX Adaptive** | ✅ | — | 専用 | Companion（要再起動） | 44.1 / 48 / 96 kHz（24-bit）。低遅延（LL/ULL）は 48 kHz 専用 |
 | **aptX HD** | ✅ | — | ✅ | アプリのみ | SW / HW オフロード両対応 |
-| **LHDC v5** | ✅ | — | — | アプリのみ | 端末内蔵エンコーダーを解放 |
+| **LHDC v5** | ✅ | — | — | アプリのみ | 内蔵エンコーダーを解放。Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択（Auto / 500 / 900 / 1000 kbps）対応 |
 | **Opus (A2DP)** | ✅ | ✅ | — | アプリのみ | 送受信どちらも対応 |
 | **LDAC** | ✅（純正） | — | ✅（任意） | アプリのみ（※） | ※全音質でのオフロードは Companion 導入を推奨（初期設定オフ） |
 | **AAC** | ✅（純正） | ✅ | ✅ | アプリのみ | iPhone / Mac からの高音質受信に対応 |
+| **SBC XQ** | ✅（オプトイン） | — | —（AOSP SW） | アプリのみ（切替時 BT 再起動） | Dual Channel 最大 618 / 648 kbps（44.1 / 48 kHz）。標準 SBC と切替可能 |
 | **aptX / SBC / SSC** | ✅（純正） | SBC のみ ✅ | ✅（純正） | アプリのみ | 純正コーデックもそのまま利用可能 |
 
 - 開発者向けオプションの「Bluetooth オーディオコーデック」一覧にも対応コーデックが表示され、再生中にサンプルレート（44.1 / 48 / 96 kHz）を切り替えられます。
@@ -68,7 +80,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 | **対象端末** | **Snapdragon 搭載の Samsung Galaxy**（`arm64-v8a`）<br>Galaxy S23 / S24 / S25 / S26 シリーズなど。**Galaxy S26 Ultra で実機検証済み**です。利用できる機能は機種や OS によって異なります。<br>※ **Exynos / MediaTek 搭載機は非対応**（自動スキップされます） |
 | **OS** | Android 14〜17+（One UI 6.1〜9+） |
 | **必須環境** | **Vector**（libxposed API 102・ネイティブフック対応） |
-| **任意環境** | **root（KernelSU / APatch / Magisk）** は Companion（APM パッチ、aptX Adaptive / Lossless など）の導入や ADSP ライブ計測に必要です。環境によってはマウント用メタモジュール（Hybrid Mount 等）も必要です。 |
+| **任意環境** | **root（KernelSU / APatch / Magisk）** は Companion（APM パッチ、aptX Adaptive / Lossless、BT Audio HAL パッチなど）の導入、アプリ内 Bluetooth プロセス再起動、ADSP ライブ計測に必要です。環境によってはマウント用メタモジュール（Hybrid Mount 等）も必要です。 |
 
 ---
 
@@ -78,8 +90,8 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 2. **Vector** で「Galaxy Codec Tools」を有効にし、適用範囲を選びます。
    - **Bluetooth**（`com.android.bluetooth`）— **必須**
    - **設定**（`com.android.settings`）— 開発者向けオプションの表示拡張を使う場合（推奨）
-   - **システムフレームワーク**（`system`）— サンプルレートの高速切替や通話・マイク制御（VoIP の高音質維持／Bluetooth マイク無効化）で `system_server` のフックを使う場合（有効化後に端末を再起動）
-3. Bluetooth を一度オフ→オン（または端末を再起動）し、アプリの「診断」タブでフックが有効になっていれば完了です。
+   - **システムフレームワーク**（`system`）— サンプルレートの高速切替、スピーカーフォールバック復旧、通話・マイク制御（VoIP の高音質維持／Bluetooth マイク無効化）で `system_server` のフックを使う場合（有効化後に端末を再起動）
+3. Bluetooth を一度オフ→オン（またはアプリ内の「Bluetooth プロセスを再起動」／端末再起動）を実行し、アプリの「診断」タブでフックが有効になっていれば完了です。
 
 ---
 
@@ -99,8 +111,9 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 - **aptX Lossless / 96 kHz 高ビットレートには 5 GHz / 6 GHz Wi-Fi（または Wi-Fi オフ）を推奨**: 2.4 GHz Wi-Fi に接続中は共存制御により Bluetooth の上限レベルが下がり、Lossless にならず 96 kHz のビットレートも抑えられます。
 - **低遅延モード（LL / ULL）は 48 kHz 専用**: 44.1 kHz（Lossless）や 96 kHz では自動で高音質（HQ）モードになります。音切れが増える場合はオフにしてください。
+- **SBC XQ の切り替え**: SBC XQ をオン／オフした際は、同期バナーの案内に従って Bluetooth プロセスを再起動すると、SBC のエンコーダー経路（AOSP ソフトウェア ⇔ Samsung オフロード）が確実に切り替わります。
 - **受信側（A2DP Sink）の同時有効数**: 送信側で全 8 コーデックを有効にしている場合、受信側で同時に使えるのは **SBC ＋ もう 1 つ（既定は AAC）** です。AAC と Opus を両方受信したい場合は送信側の解放コーデックを 1 つオフにしてください。
-- **音が出ない・不調なとき**: 該当スイッチをオフにして Bluetooth を入れ直すか、「診断」タブからクラッシュ保護状態を確認・リセットしてください。物理パーティションは触っていないため、モジュールを外して再起動すればいつでも純正状態に戻ります。
+- **音が出ない・不調なとき**: 該当スイッチをオフにして Bluetooth プロセスを再起動するか、「診断」タブからクラッシュ保護状態を確認・リセットしてください。物理パーティションは触っていないため、モジュールを外して再起動すればいつでも純正状態に戻ります。
 
 ---
 
@@ -109,22 +122,24 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 ### 仕組みと保護機構
 - **動的バイナリスキャン＆DexKit**: `libbluetooth_jni.so` の ARM64 命令パターン探索と DexKit（キャッシュ付き）でフック先を動的に解決し、OS 更新や機種差に対応します。
+- **LHDC v5 ランタイムパッチ**: `libbluetooth_jni.so` 内の LHDC v5 エンコーダーおよび関連処理に対してパターン照合を行い、衝突・不整合がある場合は適用を見送る安全設計で Android 17 / One UI 9 での再生障害を解消します。
 - **Snapdragon 専用ガード**: Qualcomm / Snapdragon 以外の端末ではフックを自動でスキップします。
 - **CrashGuard**: 起動直後の異常終了が続く場合、対象のフックを自動停止してループを防ぎます。
 - **QHS 4 層フォールバック**: 未署名 BT NVM の TLV 長完全一致チェック（署名付き／未知構造を拒否）、OTA 変更検出、起動未完了時の自動オフ、Bluetooth HAL 異常時の自動撤去を備えています。
+- **イベント駆動 SystemAudioSync**: `system_server` 側フックはイベント駆動で動作し、待機時の不要なウェイクアップを発生させません。
 - **Companion モジュール管理**: アプリ起動時に内蔵 Companion とのバージョン差を検出し、更新・再導入を上部の永続バナーから行えます。
 - **永続診断ログ**: 最大 400 行のイベントログを MAC アドレス匿名化（`<MAC>`）付きで保存・共有・コピーできます。
 - **非対応項目**: TWS+（旧左右独立 2 リンク）、モノラル専用機器、aptX Adaptive の SW エンコード／A2DP Sink 受信、LC3Q（ADSP デコーダーのみで送信エンコード非対応）。
 
 ### ビルド・テスト
-APK ビルド時に Android NDK 29 で Companion モジュールを生成して内蔵します。単体 ZIP は `bash companion/build_companion.sh` で `artifacts/` に出力できます。  
+APK ビルド時に Android NDK で Companion モジュールを生成して内蔵します。単体 ZIP は `bash companion/build_companion.sh` で `artifacts/` に出力できます。  
 署名付きビルドには環境変数 `GALAXY_CODEC_SIGNING_PROPERTIES` にリポジトリ外の署名プロパティファイルを指定してください。
 
 ```bash
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
+C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `Lhdcv5RuntimePatchTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
 
 </details>
 
@@ -132,11 +147,11 @@ C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecT
 
 ## 謝辞・出典
 
-以下のリポジトリから BT NVM の置き換え方法を参考にしたことで、QHS に対応できました。**EmilyTsum 氏**・**lukemarshburn 氏**に感謝します。
-
-- [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
-- [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
-- [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)
+- **BT NVM 置き換え・QHS 対応**: 以下のリポジトリを参考にさせていただいたことで、QHS に対応できました。**EmilyTsum 氏**・**lukemarshburn 氏**に感謝します。
+  - [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
+  - [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
+  - [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)
+- **Android 17 / One UI 9 向け Samsung LHDC v5 修正**: Samsung 版 LHDC v5 エンコーダーの修正設計を公開してくださった **`@Fexture69`** 氏に感謝します。
 
 ---
 
