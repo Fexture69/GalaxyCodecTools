@@ -20,6 +20,17 @@ class SettingsCodecListPolicyTest {
         suffix: String = "（非対応）",
     ) = SettingsCodecListPolicy.buildPlan(local, selectable, active, hd, connected, suffix)
 
+    @Test fun unsupportedSuffixUsesSettingsLanguageAndFallsBackToEnglish() {
+        for ((language, expected) in listOf("ja" to "（非対応）", "zh" to "（不支持）", "ko" to "(미지원)",
+            "en" to "(Unsupported)", "fr" to "(Unsupported)", null to "(Unsupported)")) {
+            val suffix = SettingsCodecListPolicy.unsupportedSuffix(language)
+            val result = plan(selectable = setOf(0L), suffix = suffix)
+            assertEquals("SBC", result.entries[0])
+            assertEquals("AAC $expected", result.entries[1])
+            assertEquals("AAC", plan(connected = false, suffix = suffix).entries[1])
+        }
+    }
+
     @Test fun aptxLlHasItsOwnIdBetweenClassicAndHd() {
         val option = 33557247L to "aptX LL"
         assertEquals(option.first, SettingsCodecListPolicy.CODEC_ID_APTX_LL)

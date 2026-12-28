@@ -26,6 +26,7 @@ internal object DiagnosticReportBuilder {
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockAptxLl" to unlockAptxLl,
             "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
+            LHDC_BITRATE_KEY to lhdcBitrate.name,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
             "sbcXqMode" to sbcXqMode.name,
             "preset" to preset.name, "custom" to custom.toSortedMap(),

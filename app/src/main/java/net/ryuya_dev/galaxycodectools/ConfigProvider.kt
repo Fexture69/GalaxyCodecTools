@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicLong
 // 設定の保存と Bluetooth・システムサーバーへの受け渡しに同じキーを使う。
 internal const val SINK_OPUS_KEY = "unlockSinkOpus"
 internal const val SINK_AAC_KEY = "unlockSinkAac"
+internal const val LHDC_BITRATE_KEY = "lhdcBitrate"
 internal const val HFP_LC3_SWB_KEY = "hfpLc3Swb"
 internal const val HFP_APTX_VOICE_KEY = "hfpAptxVoice"
 internal const val KEEP_HIGH_QUALITY_IN_VOIP_KEY = "keepHighQualityInVoip"

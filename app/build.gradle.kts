@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 70
-        versionName = "0.3.37"
+        versionCode = 71
+        versionName = "0.3.38"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -45,7 +45,7 @@ android {
     }
     androidResources {
         // 自アプリの翻訳ロケールのみを保持し、Material / AndroidX の未使用ロケールを除外
-        localeFilters += listOf("en", "ja")
+        localeFilters += listOf("en", "ja", "ko", "zh-rCN")
     }
     dependenciesInfo {
         includeInApk = false

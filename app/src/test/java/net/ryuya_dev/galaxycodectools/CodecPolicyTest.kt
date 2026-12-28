@@ -108,6 +108,50 @@ class CodecPolicyTest {
         }
     }
 
+    @Test fun lhdcBitrateUsesTaggedQualityAndOnlyReplacesDefaultPreferences() {
+        assertEquals(listOf(9, 6, 7, 8), LhdcBitrate.entries.map { it.qualityIndex })
+        for (bitrate in LhdcBitrate.entries) {
+            val tagged = 0x8000L + bitrate.qualityIndex
+            assertEquals(tagged, CodecPolicy.lhdcV5QualitySpecific1(bitrate))
+            assertEquals(bitrate.qualityIndex, CodecPolicy.lhdcV5QualityIndex(tagged))
+            assertNull(CodecPolicy.lhdcV5QualityIndex(tagged or 0x4000L))
+            assertNull(CodecPolicy.lhdcV5QualityIndex(bitrate.qualityIndex.toLong()))
+            val s = CodecSettings(lhdcBitrate = bitrate, lowLatencyMode = true)
+            val extra = 0x12345678ABCD3200L
+            assertEquals(extra or tagged, CodecPolicy.lhdcV5QualitySpecific1(bitrate, extra or 0xc0ffL))
+            assertEquals(extra or tagged, CodecPolicy.lhdcV5PreferenceSpecific1(s, 7, extra or 0x8009L))
+            for (current in listOf(0L, 0x8009L)) {
+                val expected = if (bitrate == LhdcBitrate.AUTO) current else tagged
+                assertEquals(expected, CodecPolicy.lhdcV5PreferenceSpecific1(s, 7, current))
+                for (disabled in listOf(s.copy(masterEnabled = false), s.copy(unlockLhdcv5 = false),
+                    s.copy(lhdcv5Supported = false)))
+                    assertEquals(current, CodecPolicy.lhdcV5PreferenceSpecific1(disabled, 7, current))
+                assertEquals(current, CodecPolicy.lhdcV5PreferenceSpecific1(s, 8, current))
+            }
+            for (explicit in listOf(0x8005L, 0x8006L, 0x8007L, 0x8008L, 0xc009L))
+                assertEquals(explicit, CodecPolicy.lhdcV5PreferenceSpecific1(s, 7, explicit))
+        }
+    }
+
+    @Test fun lhdcBitrateLimitsAttemptsPerDeviceEvenWhenReceiverCapsAt400() {
+        val attempts = LhdcBitrateAttempts<Int>()
+        val capped = 0x8005L
+        assertNull(attempts.request(1, 0, LhdcBitrate.AUTO))
+        assertNull(attempts.request(1, 0x8008, LhdcBitrate.HIGH_1000))
+        assertEquals(0x8008L, attempts.request(1, 0, LhdcBitrate.HIGH_1000))
+        repeat(8) { assertNull(attempts.request(1, capped, LhdcBitrate.HIGH_1000)) }
+        assertEquals(0x8008L, attempts.request(2, capped, LhdcBitrate.HIGH_1000))
+        assertEquals(0x8007L, attempts.request(1, capped, LhdcBitrate.HIGH_900))
+        assertNull(attempts.request(1, capped, LhdcBitrate.HIGH_900))
+        assertEquals(0x8009L, attempts.request(1, 0, LhdcBitrate.AUTO))
+        assertNull(attempts.request(1, capped, LhdcBitrate.AUTO))
+        attempts.reset(1)
+        assertEquals(0x8008L, attempts.request(1, capped, LhdcBitrate.HIGH_1000))
+        assertNull(attempts.request(2, capped, LhdcBitrate.HIGH_1000))
+        attempts.reset()
+        assertEquals(0x8008L, attempts.request(2, capped, LhdcBitrate.HIGH_1000))
+    }
+
     @Test fun lhdcLatencyPreservesUnrelatedBitsAndLimitsAttempts() {
         val original = 0x12345678AA123456L
         val on = CodecPolicy.lhdcV5LowLatencySpecific2(original, true)

@@ -1,0 +1,15 @@
+<resources>
+    <string name="material_you_summary">使应用配色跟随壁纸变化（关闭时使用默认蓝色主题）</string>
+    <string name="material_you_unavailable">此设备不支持动态取色，将使用默认蓝色主题</string>
+    <string name="catalog_summary">%2$d 项参考 · %1$d 个开源库</string>
+    <string name="catalog_libraries">开源库</string>
+    <string name="catalog_credits">致谢与参考</string>
+    <string name="credit_badge">参考</string>
+    <string name="credit_emilytsum_note">Shizuka / shizuka-galaxy\nBT NVM 替换方案参考来源</string>
+    <string name="credit_emilytsum_body">感谢 EmilyTsum —— 参考这些仓库中的 BT NVM 替换方法，使 QHS 支持得以实现。\n\nhttps://github.com/EmilyTsum/Shizuka\nhttps://github.com/EmilyTsum/shizuka-galaxy</string>
+    <string name="credit_lukemarshburn_note">Shizuka（分支）\nGalaxy S26 Ultra BT NVM 替换方案</string>
+    <string name="credit_lukemarshburn_body">感谢 lukemarshburn —— 参考此仓库中 Galaxy S26 Ultra 的 BT NVM 替换方法，使 QHS 支持得以实现。\n\nhttps://github.com/lukemarshburn/Shizuka</string>
+    <string name="catalog_search">搜索参考与开源库</string>
+    <string name="catalog_empty">没有匹配的条目</string>
+    <string name="catalog_copied">已复制</string>
+</resources>

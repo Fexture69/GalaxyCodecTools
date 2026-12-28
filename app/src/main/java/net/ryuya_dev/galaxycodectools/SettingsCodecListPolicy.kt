@@ -38,6 +38,13 @@ internal object SettingsCodecListPolicy {
 
     fun legacyOption(index: Int) = legacy[index]
 
+    fun unsupportedSuffix(language: String?) = when (language) {
+        "ja" -> "（非対応）"
+        "zh" -> "（不支持）"
+        "ko" -> "(미지원)"
+        else -> "(Unsupported)"
+    }
+
     // LDAC の既知の表現だけを同一視し、ベンダー独自の上位ビットは残す。
     fun comparisonId(id: Long) = if (id == CODEC_ID_LDAC) CODEC_ID_SONY_LDAC else id
 

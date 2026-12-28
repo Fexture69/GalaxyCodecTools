@@ -52,6 +52,18 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         ).takeUnless { Modifier.isStatic(it.modifiers) || Modifier.isAbstract(it.modifiers) || it.isBridge }
     }.getOrNull()
 
+    // サービス側が同一コーデックの再設定を省略する場合も、純正の送信インターフェースを使う。
+    fun nativeCodecPreference(): Method? {
+        val owner = "com.android.bluetooth.a2dp.A2dpNativeInterface"
+        for (type in listOf(Array<BluetoothCodecConfig>::class.java, BluetoothCodecConfig::class.java)) {
+            for (result in listOf(java.lang.Boolean.TYPE, Void.TYPE)) {
+                optionalMethod(owner, "setCodecConfigPreference", result, BluetoothDevice::class.java, type)
+                    ?.let { return it }
+            }
+        }
+        return null
+    }
+
     fun peerSupportedCodec(): Method? = runCatching {
         loader.loadClass(A2dpTarget.STATUS.className).getDeclaredMethod(
             "isPeerSupportedCodec", BluetoothDevice::class.java, Integer.TYPE,

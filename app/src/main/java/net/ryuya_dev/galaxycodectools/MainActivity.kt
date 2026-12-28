@@ -359,9 +359,10 @@ class MainActivity : AppCompatActivity() {
         unlock.divider()
         val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
         unlock.divider()
-        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
+        val lhdc = unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
             save(settings.copy(unlockLhdcv5 = it))
         }
+        val bitrate = unlock.childColumn().apply { lhdcBitrateControls() }
         unlock.divider()
         unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus, singleLineHint = true) {
             save(settings.copy(unlockOpus = it))
@@ -375,7 +376,9 @@ class MainActivity : AppCompatActivity() {
             qhs.text to R.string.qhs_hint,
             aptxLl.text to R.string.unlock_aptx_ll,
         ))
-        val updateCodecs = codecs.bindControls(unlock)
+        val updateCodecs = codecs.bindControls(unlock) { available ->
+            bitrate.enableTree(available && lhdc.isChecked)
+        }
         val updateTuning = playbackTuningCard(hd)
         val updatePriority = priorityCard()
 
@@ -648,6 +651,33 @@ class MainActivity : AppCompatActivity() {
         return panel.bindControls(controls)
     }
 
+    private fun RadioGroup.modeButton(title: Int, selected: Boolean, choose: () -> Unit) =
+        MaterialRadioButton(context).apply {
+            id = View.generateViewId()
+            setText(title)
+            minHeight = dp(48)
+            isChecked = selected
+            setOnClickListener { choose() }
+        }.also { addView(it, -1, -2) }
+
+    private fun LinearLayout.lhdcBitrateControls() {
+        subheading(R.string.lhdc_bitrate_title)
+        label(getString(R.string.lhdc_bitrate_hint), M.style.TextAppearance_Material3_BodySmall)
+        val group = RadioGroup(context)
+        addView(group, -1, -2)
+        for (bitrate in LhdcBitrate.entries) {
+            val title = when (bitrate) {
+                LhdcBitrate.AUTO -> R.string.lhdc_bitrate_auto
+                LhdcBitrate.MID_500 -> R.string.lhdc_bitrate_500
+                LhdcBitrate.HIGH_900 -> R.string.lhdc_bitrate_900
+                LhdcBitrate.HIGH_1000 -> R.string.lhdc_bitrate_1000
+            }
+            group.modeButton(title, settings.lhdcBitrate == bitrate) {
+                save(settings.copy(lhdcBitrate = bitrate))
+            }
+        }
+    }
+
     private fun sbcXqOption(mode: SbcXqMode) = when (mode) {
         SbcXqMode.OFF -> R.string.sbc_xq_off to R.string.sbc_xq_off_summary
         SbcXqMode.AUTO -> R.string.sbc_xq_auto to R.string.sbc_xq_auto_summary
@@ -662,14 +692,9 @@ class MainActivity : AppCompatActivity() {
         addView(group, -1, -2)
         for (mode in SbcXqMode.entries) {
             val (title, summary) = sbcXqOption(mode)
-            val radio = MaterialRadioButton(context).apply {
-                id = View.generateViewId()
-                setText(title)
-                minHeight = dp(48)
-                isChecked = settings.sbcXqMode == mode
-                setOnClickListener { save(settings.copy(sbcXqMode = mode)) }
+            val radio = group.modeButton(title, settings.sbcXqMode == mode) {
+                save(settings.copy(sbcXqMode = mode))
             }
-            group.addView(radio, -1, -2)
             group.label(getString(summary), M.style.TextAppearance_Material3_BodySmall).apply {
                 setPaddingRelative(dp(40), 0, dp(4), dp(8))
                 setOnClickListener { radio.performClick() }
@@ -865,6 +890,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             message(when {
+                LHDC_BITRATE_KEY in changes -> R.string.lhdc_bitrate_saved
                 "sbcXqMode" in changes -> R.string.sbc_xq_saved
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
                 LE_AUDIO_CODEC_EXTENSION_KEY in changes || "leAudioUnlockOpus" in changes ||

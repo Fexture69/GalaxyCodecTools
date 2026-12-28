@@ -1,4 +1,5 @@
 #include "ElfScanner.h"
+#include "Lhdcv5RuntimePatch.h"
 #include "AptxAdaptiveCodec.h"
 #include "AptxLlCodec.h"
 #include "NativeHookApi.h"
@@ -15,6 +16,7 @@
 #include <sys/system_properties.h>
 #endif
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -472,6 +474,52 @@ constexpr uint64_t vendorCodec(uint32_t vendor, uint16_t codec) {
   return 0xff | (uint64_t(vendor) << 8) | (uint64_t(codec) << 40);
 }
 
+constexpr auto lhdcv5Id = vendorCodec(0x53a, 0x4c35);
+std::atomic<bool> lhdcv5Examined{}, lhdcv5HalOk{}, lhdcv5EnqOk{};
+std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfPatched{};
+std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5EnqError{"none"};
+std::mutex lhdcv5EnqMutex;
+bool lhdcv5EnqExamined{};
+
+void attemptLhdcv5EnqueuePatch() {
+  if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate) return;
+  // 送受信が重なった場合も、先に入った側の書き換えが終わるまで待つ。
+  std::lock_guard lock(lhdcv5EnqMutex);
+  if (lhdcv5EnqExamined) return;
+  lhdcv5EnqExamined = true;
+  const auto plan = findLhdcv5EnqueueDualAudioPatch(image);
+  const auto error = applyLhdcv5EnqueueDualAudioPatch(image, plan);
+  lhdcv5EnqError = error ? error : "none";
+  lhdcv5EnqOk = !error;
+  recordEvent("LHDCV5_ENQ", "ok=%d err=%s", !error, lhdcv5EnqError.load());
+}
+
+void attemptLhdcv5RuntimePatches() {
+  if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate || lhdcv5Examined.exchange(true)) return;
+  const auto checks = findLhdcv5OverflowChecks(image);
+  const auto ovfError = applyLhdcv5OverflowPatch(image, checks);
+  lhdcv5OvfFound = checks.count;
+  lhdcv5OvfPatched = ovfError ? 0 : checks.count;
+  lhdcv5OvfError = ovfError ? ovfError : "none";
+  recordEvent("LHDCV5_OVF", "found=%zu patched=%zu err=%s", checks.count, lhdcv5OvfPatched.load(),
+              lhdcv5OvfError.load());
+  const auto hal = findLhdcv5SehSetupCodecPatch(image);
+  const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
+  lhdcv5HalError = halError ? halError : "none";
+  lhdcv5HalOk = !halError;
+  recordEvent("LHDCV5_HAL", "ok=%d reg=%u err=%s", !halError, hal.fileReg, lhdcv5HalError.load());
+  // 通常は LHDC v5 の設定交渉まで Dual Audio の分岐を残す。
+  if (originalAvdtBld.load() || originalAvdtPrs.load()) {
+    std::lock_guard lock(lhdcv5EnqMutex);
+    if (!lhdcv5EnqExamined) {
+      lhdcv5EnqError = "deferred";
+      recordEvent("LHDCV5_ENQ", "deferred");
+    }
+  } else {
+    attemptLhdcv5EnqueuePatch();
+  }
+}
+
 struct MediaCodecId {
   uint64_t id{unknownCodec};
   uint8_t losc{};
@@ -490,7 +538,7 @@ struct MediaCodecId {
       case vendorCodec(0xd7, 0x24): label = "aptX-HD"; break;
       case vendorCodec(0xd7, 0xad): label = "aptX-AD"; break;
       case vendorCodec(0x12d, 0xaa): label = "LDAC"; break;
-      case vendorCodec(0x53a, 0x4c35): label = "LHDCv5"; break;
+      case lhdcv5Id: label = "LHDCv5"; break;
       case vendorCodec(0xe0, 0x01): label = "Opus"; break;
       case vendorCodec(0x75, 0x01):
       case vendorCodec(0x75, 0x0103): label = "SSC"; break;
@@ -519,6 +567,9 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
         for (unsigned i = 0; i < 6; ++i) found.id |= uint64_t(p[4 + i]) << (8 * (i + 1));
         // 能力広告で直前の送信設定を上書きしない。LL は展開せずにそのまま判別できる。
         if (compact && found.id == vendorCodec(0x0a, 0x02)) found.isCap = isAptxLlCapabilityInfo(p + 1);
+        // 周波数とビット深度が一つずつ選択されていない広告では Dual Audio を維持する。
+        if (compact && found.id == lhdcv5Id)
+          found.isCap = size < 10 || !std::has_single_bit(p[10] & 0x3fu) || !std::has_single_bit(p[11] & 7u);
       }
     }
     len -= size + 2;
@@ -546,6 +597,7 @@ uint8_t avdtMsgPrsCfgHook(void *cfg, Info p, uint16_t len, uint8_t *elem, uint8_
   processingCodec = codec.id;
   if (codec.losc) {
     recordEvent("AVDT_PRS", "codec=%s losc=%u sig=%u", codec.name().data(), unsigned(codec.losc), unsigned(sigId));
+    if (codec.id == lhdcv5Id && sigId == 3) attemptLhdcv5EnqueuePatch();
     if (codec.adaptive() && adaptiveEnabled()) {
       refreshAdaptiveQhs();
       captureAptxAdaptivePeerTlv(p, len, sigId);
@@ -573,6 +625,7 @@ void avdtMsgBldCfgHook(uint8_t **p, const void *cfg) {
   const auto codec = start && *p && *p >= start ? identifyCodec(start, *p - start, true) : MediaCodecId{};
   if (!codec.losc) return;
   if (!codec.isCap) {
+    if (codec.id == lhdcv5Id) attemptLhdcv5EnqueuePatch();
     lastTxCodec = codec.id;
     if (effectiveSbcXqMode() != SbcXqMode::Off) {
       std::lock_guard lock(sbcXqMutex);
@@ -1695,6 +1748,7 @@ void installTargets() noexcept {
       installDiagnostic("osiPropGetBool", targets.osiPropGetBool,
                         osiPropGetBoolHook, originalOsiPropGetBool, tx);
       attemptPlaybackHooks();
+      attemptLhdcv5RuntimePatches();
       return;
     }
   } catch (...) {
@@ -1711,6 +1765,7 @@ void attempt() noexcept {
   if (!masterEnabled || !installHook.load()) return;
   if (examined) {
     attemptPlaybackHooks();
+    attemptLhdcv5RuntimePatches();
     return;
   }
   const auto candidate = findImage();
@@ -1780,7 +1835,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadLdac = ldac;
   masterEnabled = master;
   refreshAvdtAbortTarget();
-  if (master && (!examined || (ldac && !ldacExamined)))
+  if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined)))
     requestInstall();
 }
 
@@ -1870,7 +1925,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdapti
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JNIEnv *env, jclass) {
-  char buffer[8192];
+  char buffer[12288];
   const auto response = offloadResponse.last.load(), started = a2dpStarted.last.load();
   const auto request = halStartRequest.last.load();
   const auto update = halUpdateConfig.snapshot(), session = halStartSession.snapshot();
@@ -1898,6 +1953,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "rva_sup=0x%llx;rva_create=0x%llx;rva_hal=0x%llx;rva_sink_sup=0x%llx;"
       "rva_sink_dec=0x%llx;rva_aac_ctor=0x%llx;"
       "aptx_hd_hits=%llu;lhdcv5_hits=%llu;opus_hits=%llu;priority_hits=%llu;hal_hits=%llu;"
+      "lhdcv5_ovf_found=%zu;lhdcv5_ovf_patched=%zu;lhdcv5_ovf_err=%s;"
+      "lhdcv5_hal_ok=%d;lhdcv5_hal_err=%s;lhdcv5_enq_ok=%d;lhdcv5_enq_err=%s;"
       "aptx_ad_ready=%d;aptx_ad_mask=0x%x;aptx_ad_conflicts=0x%x;aptx_ad_hits=%llu;"
       "aptx_ad_hal_hits=%llu;aptx_ad_offload_hits=%llu;rva_hal_cfg=0x%llx;rva_offload_start=0x%llx;"
       "aptx_ad_init_hits=%llu;aptx_ad_equals_hits=%llu;rva_vendor_init=0x%llx;rva_codec_equals=0x%llx;"
@@ -1972,6 +2029,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(opusHits.load()),
       static_cast<unsigned long long>(priorityHits.load()),
       static_cast<unsigned long long>(halHits.load()),
+      lhdcv5OvfFound.load(), lhdcv5OvfPatched.load(), lhdcv5OvfError.load(),
+      lhdcv5HalOk.load(), lhdcv5HalError.load(), lhdcv5EnqOk.load(), lhdcv5EnqError.load(),
       aptxAdReady.load(), ad.aptxAdFoundMask, ad.aptxAdConflictMask,
       static_cast<unsigned long long>(aptxAdHits.load()),
       static_cast<unsigned long long>(aptxAdHalHits.load()),

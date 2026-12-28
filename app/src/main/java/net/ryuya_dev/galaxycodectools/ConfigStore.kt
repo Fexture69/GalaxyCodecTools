@@ -24,7 +24,7 @@ internal class ReportOrder {
 internal const val RESET_EPOCH = "guard_reset_epoch"
 
 // 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
-private const val NATIVE_STATUS_LIMIT = 8192
+private const val NATIVE_STATUS_LIMIT = 12288
 private const val LE_AUDIO_STATE_LIMIT = 512
 private const val HFP_STATE_LIMIT = 256
 internal const val SYSTEM_AUDIO_STATE_LIMIT = 320
@@ -126,11 +126,12 @@ internal fun Bundle.sinkMode(): Boolean? = if (containsKey("sinkMode")) getBoole
 
 internal fun settingsFrom(data: Bundle) = readCodecSettings(
     data::getBoolean, data.getString("preset"), data::getInt, data.getString("leAudioMode"), data.getString("sbcXqMode"),
+    data.getString(LHDC_BITRATE_KEY),
 )
 
 internal fun readCodecSettings(
     getBoolean: (String, Boolean) -> Boolean, presetName: String?, getInt: (String, Int) -> Int,
-    leAudioModeName: String? = null, sbcXqModeName: String? = null,
+    leAudioModeName: String? = null, sbcXqModeName: String? = null, lhdcBitrateName: String? = null,
 ) = CodecSettings(
     ultraLowLatencyMode = getBoolean("ultraLowLatencyMode", false),
     lowLatencyMode = getBoolean("lowLatencyMode", false),
@@ -149,6 +150,7 @@ internal fun readCodecSettings(
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = getBoolean("unlockAptxHd", true),
     unlockLhdcv5 = getBoolean("unlockLhdcv5", true),
+    lhdcBitrate = LhdcBitrate.entries.find { it.name == lhdcBitrateName } ?: LhdcBitrate.AUTO,
     unlockOpus = getBoolean("unlockOpus", false),
     a2dpSinkMode = getBoolean("a2dpSinkMode", false),
     unlockSinkOpus = getBoolean(SINK_OPUS_KEY, false),
@@ -184,6 +186,7 @@ internal fun CodecSettings.writeSettings(
     putBoolean("unlockAptxLl", unlockAptxLl)
     putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
     putBoolean("unlockLhdcv5", unlockLhdcv5)
+    putString(LHDC_BITRATE_KEY, lhdcBitrate.name)
     putBoolean("unlockOpus", unlockOpus)
     putBoolean("a2dpSinkMode", a2dpSinkMode)
     putBoolean(SINK_OPUS_KEY, unlockSinkOpus)

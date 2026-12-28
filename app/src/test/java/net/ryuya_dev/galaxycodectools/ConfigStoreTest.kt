@@ -6,6 +6,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun lhdcBitrateSurvivesStorageProviderAndDiagnostics() {
+        val data = android.os.Bundle()
+        val defaults = settingsFrom(data)
+        assertEquals(LhdcBitrate.AUTO, defaults.lhdcBitrate)
+        for (bitrate in LhdcBitrate.entries) {
+            val saved = defaults.copy(lhdcBitrate = bitrate, unlockLhdcv5 = false, lowLatencyMode = true)
+            saved.writeSettings(data::putBoolean, data::putString, data::putInt)
+            assertEquals(bitrate.name, data.getString("lhdcBitrate"))
+            assertEquals(saved, settingsFrom(data))
+            assertEquals(bitrate.name, DiagnosticReportBuilder.settingsFields(saved)["lhdcBitrate"])
+        }
+        data.putString("lhdcBitrate", "future_mode")
+        assertEquals(LhdcBitrate.AUTO, settingsFrom(data).lhdcBitrate)
+    }
+
     @Test fun moduleVersionSurvivesBundleAndStorageRoundTrip() {
         val previous = Snapshot(pid = 12, updatedAt = 10L, hookReady = true, sinkMode = false)
         assertEquals(0, previous.moduleVersionCode)

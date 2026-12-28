@@ -180,6 +180,13 @@
     <string name="lossless_hits">aptX Adaptive 44.1 kHz · HAL configurations %1$s · Last rate %2$s Hz (QHS off, standard BR/EDR)</string>
     <string name="unlock_hd">Play 24-bit audio on supported devices.</string>
     <string name="unlock_lhdc">Use the built-in software encoder.</string>
+    <string name="lhdc_bitrate_title">LHDC v5 bitrate</string>
+    <string name="lhdc_bitrate_hint">The receiver may limit the actual bitrate.</string>
+    <string name="lhdc_bitrate_auto">Auto</string>
+    <string name="lhdc_bitrate_500">500 kbps</string>
+    <string name="lhdc_bitrate_900">900 kbps</string>
+    <string name="lhdc_bitrate_1000">1000 kbps</string>
+    <string name="lhdc_bitrate_saved">Bitrate saved. The change applies when LHDC v5 is active.</string>
     <string name="unlock_opus">For Opus receivers. Calls are unaffected.</string>
     <string name="playback_tuning">Playback tuning</string>
     <string name="sbc_xq_title">SBC XQ</string>

@@ -2211,6 +2211,78 @@ void checkSbcXqHooks() {
 }
 }
 
+// 実際のライブラリがない状態で、適用を試みた時点と保留中を区別する。
+void checkLhdcv5Deferral() {
+  image = {};
+  targets = {};
+  ready = masterEnabled = unlockLhdcv5 = true;
+  attemptLhdcv5RuntimePatches();
+  assert(!lhdcv5Examined);
+  targets.hasLhdcv5Gate = true;
+  unlockLhdcv5 = false;
+  attemptLhdcv5RuntimePatches();
+  assert(!lhdcv5Examined);
+  unlockLhdcv5 = true;
+  auto build = +[](uint8_t **end, const void *cfg) {
+    const auto bytes = static_cast<Info>(cfg);
+    std::memcpy(*end, bytes, bytes[1] + 2);
+    *end += bytes[1] + 2;
+  };
+  auto parse = +[](void *, Info, uint16_t, uint8_t *, uint8_t sig) -> uint8_t {
+    if (sig == 3) assert(lhdcv5EnqExamined);
+    return 1;
+  };
+  uint8_t config[]{7, 13, 0, 0xff, 0x3a, 5, 0, 0, 0x35, 0x4c, 0x10, 2, 1, 1, 0};
+  for (int mode = 0; mode < 3; ++mode) {
+    lhdcv5Examined = lhdcv5EnqExamined = false;
+    originalAvdtBld = mode == 0 ? build : nullptr;
+    originalAvdtPrs = mode == 1 ? parse : nullptr;
+    attemptLhdcv5RuntimePatches();
+    assert(lhdcv5Examined && lhdcv5EnqExamined == (mode == 2));
+    if (mode != 2) {
+      readStatus();
+      assert(status.find("lhdcv5_ovf_found=0;lhdcv5_ovf_patched=0;lhdcv5_ovf_err=not_found;"
+                         "lhdcv5_hal_ok=0;lhdcv5_hal_err=not_found;lhdcv5_enq_ok=0;lhdcv5_enq_err=deferred;")
+             != status.npos);
+      assert(status.find("aptx_ad_hal_features=") != status.npos);
+    }
+    if (mode == 0) {
+      uint8_t tx[sizeof(config)]{};
+      const auto send = [&] {
+        auto end = tx;
+        avdtMsgBldCfgHook(&end, config);
+        assert(end == tx + sizeof(tx));
+      };
+      config[10] = 0x35;
+      send();
+      config[10] = 0x10;
+      config[11] = 6;
+      send();
+      config[11] = 2;
+      config[4] = 0x39;
+      send();
+      config[4] = 0x3a;
+      assert(!lhdcv5EnqExamined);
+      send();
+    } else if (mode == 1) {
+      for (auto sig : {2, 9, 12}) {
+        assert(avdtMsgPrsCfgHook(nullptr, config, sizeof(config), nullptr, sig) == 1);
+        assert(!lhdcv5EnqExamined);
+      }
+      assert(avdtMsgPrsCfgHook(nullptr, config, sizeof(config), nullptr, 3) == 1);
+    }
+    assert(lhdcv5EnqExamined && std::string_view(lhdcv5EnqError.load()) == "not_found");
+    const auto events = nativeEvents.read();
+    assert(std::strstr(events.data(), "LHDCV5_OVF") && std::strstr(events.data(), "LHDCV5_HAL") &&
+           std::strstr(events.data(), "LHDCV5_ENQ ok=0"));
+    recordEvent("TEST", "once");
+    const auto before = nativeEvents.read();
+    attemptLhdcv5RuntimePatches();
+    attemptLhdcv5EnqueuePatch();
+    assert(before == nativeEvents.read());
+  }
+}
+
 int main() {
   masterEnabled = true;
   checkInstallation();
@@ -2316,4 +2388,5 @@ int main() {
   checkLeAudioEncodingMetadata();
   checkBluetoothProperties();
   checkSbcXqHooks();
+  checkLhdcv5Deferral();
 }

@@ -360,7 +360,10 @@ internal class A2dpHooks(
     private val fastReconfigLogged = AtomicBoolean()
     private val resolver = A2dpSymbols(loader)
     private val lhdcAttempts = LhdcLatencyAttempts<BluetoothDevice>()
+    private val lhdcBitrateAttempts = LhdcBitrateAttempts<BluetoothDevice>()
     private val preferenceMethod = resolver.codecPreference()
+    private val nativePreferenceMethod = resolver.nativeCodecPreference()
+    @Volatile private var nativeInterfaceRef = WeakReference<Any>(null)
     private val automaticLhdcRequest = ThreadLocal<Config>()
     private val allowLatency = resolver.allowLowLatencyAudio()
     @Volatile private var properties = SnapdragonGuard.properties()
@@ -450,8 +453,12 @@ internal class A2dpHooks(
                 return
             }
             if (intent.action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
-                if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED) {
-                    disconnected(intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java))
+                val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
+                    BluetoothProfile.STATE_DISCONNECTED -> disconnected(device)
+                    BluetoothProfile.STATE_CONNECTED -> if (device != null && CodecPolicy.unlock(settings, 7)) {
+                        a2dpService()?.let { applyCurrentLhdc(it, device, false) }
+                    }
                 }
                 scheduleProfileRefresh()
                 return
@@ -481,6 +488,7 @@ internal class A2dpHooks(
                 leAudio.retire()
                 headset.retire()
                 serviceRef.clear()
+                nativeInterfaceRef.clear()
                 lastPreferenceBlock.set(null)
                 lastNormalization.set(null)
                 cancelActivation()
@@ -500,6 +508,7 @@ internal class A2dpHooks(
             pendingActivate.get()?.takeIf { it.device == device }?.let { cancelActivation(it) }
         }
         lhdcAttempts.reset(device)
+        lhdcBitrateAttempts.reset(device)
         resetNegotiation("disconnected")
     }
 
@@ -548,7 +557,9 @@ internal class A2dpHooks(
                     headset.bluetoothOff()
                 }
                 serviceRef.clear()
+                nativeInterfaceRef.clear()
                 lhdcAttempts.reset()
+                lhdcBitrateAttempts.reset()
                 resetNegotiation("bt_off")
                 sink = SinkSession()
                 sinkMode = false
@@ -616,23 +627,38 @@ internal class A2dpHooks(
         if (retired) serviceRef.clear()
     }
 
+    private fun a2dpService() = serviceRef.get()
+        ?: loader.profileService("a2dp.A2dpService", "getA2dpService", "getA2dpService")?.also(::rememberService)
+
+    private fun applyCurrentLhdc(service: Any, device: BluetoothDevice, latencyToggled: Boolean) {
+        runCatching {
+            val status = bindings[A2dpTarget.STATUS]?.method?.invoke(service, device) as? BluetoothCodecStatus
+            status?.codecConfig?.let { applyLhdcBitrate(service, device, it, latencyToggled) }
+        }.onFailure { context.hookError("lhdc_config", it) }
+    }
+
     private fun applySettings(next: CodecSettings) {
-        val changed = settings.lowLatencyEnabled != next.lowLatencyEnabled
-        if (settings != next) lhdcAttempts.reset()
+        val latencyChanged = settings.lowLatencyEnabled != next.lowLatencyEnabled
+        val bitrateEnabled = CodecPolicy.unlock(next, 7)
+        val bitrateChanged = bitrateEnabled &&
+            (!CodecPolicy.unlock(settings, 7) || settings.lhdcBitrate != next.lhdcBitrate)
+        if (!bitrateEnabled) lhdcBitrateAttempts.reset()
+        if (latencyChanged || !next.lhdcv5Supported) lhdcAttempts.reset()
         settings = next
-        if (!changed) return
-        latencyOverrideLogged.set(false)
-        val service = serviceRef.get() ?: return
+        if (!latencyChanged && !bitrateChanged) return
+        if (latencyChanged) latencyOverrideLogged.set(false)
+        val service = if (bitrateChanged && A2dpTarget.STATUS in bindings) a2dpService() else serviceRef.get()
+        if (service == null) return
         runCatching {
             val device = activeDevice(service).getOrThrow() ?: return
-            if (next.lhdcv5Supported) runCatching {
-                val status = bindings[A2dpTarget.STATUS]?.method?.invoke(service, device) as? BluetoothCodecStatus
-                status?.codecConfig?.let { applyLhdcLatency(service, device, it, true) }
-            }.onFailure { context.hookError("lhdc_ll", it) }
+            if (next.lhdcv5Supported) applyCurrentLhdc(service, device, latencyChanged)
+            if (!latencyChanged) return
             val method = allowLatency ?: return
             val adapter = requireNotNull(resolver.getAdapterService(service))
             check(method.invoke(adapter, next.lowLatencyEnabled, device) == true)
-        }.onFailure { context.diagnostic("low_latency_audio", it.diagnosticSummary(), "W") }
+        }.onFailure {
+            context.diagnostic(if (latencyChanged) "low_latency_audio" else "lhdc_bitrate", it.diagnosticSummary(), "W")
+        }
     }
 
     @Synchronized private fun refresh(requested: CodecSettings): Boolean {
@@ -712,6 +738,7 @@ internal class A2dpHooks(
                 "hd=${flag(requested.unlockAptxHd, masterEnabled && unlockAptxHd)}" +
                 "(offload=${flag(requested.offloadAptxHd, masterEnabled && unlockAptxHd && offloadAptxHd)}) " +
                 "lhdc=${flag(requested.unlockLhdcv5, masterEnabled && unlockLhdcv5)} " +
+                "lhdcBitrate=$lhdcBitrate " +
                 "opus=${flag(requested.unlockOpus, masterEnabled && unlockOpus)} " +
                 "aacOffload=${flag(requested.offloadAac, masterEnabled && offloadAac)} " +
                 "ldacOffload=${flag(requested.offloadLdac, masterEnabled && offloadLdac)} " +
@@ -986,6 +1013,7 @@ internal class A2dpHooks(
         val sourceOwner = "A2dpNativeInterface"
         val getter = resolver.nativeMethods(sourceOwner, "getSupportedCodecTypes").singleOrNull()
         registerNative(resolver, sourceOwner, "init", sync = true) { method, chain, result ->
+            if (result != false) nativeInterfaceRef = WeakReference(chain.thisObject)
             val (prioritySlot, offloadSlot) = resolver.configPositions(method)
             val configs = chain.args[prioritySlot]
             synchronized(this) {
@@ -1167,8 +1195,7 @@ internal class A2dpHooks(
         val generation = reports.current
         reportAsync(generation) {
             if (!adapterOn) return@reportAsync
-            val service = serviceRef.get()
-                ?: loader.profileService("a2dp.A2dpService", "getA2dpService", "getA2dpService")
+            val service = a2dpService()
             val active = activeDevice(service)
             val status = nativeStatus()
             if (updateProfiles(generation, service, service.profileField("mA2dpServiceHelper"), active.getOrNull() ?: device,
@@ -1236,28 +1263,52 @@ internal class A2dpHooks(
             .setCodecSpecific3(config.codecSpecific3).setCodecSpecific4(config.codecSpecific4).build()
     }
 
-    private fun lhdcConfig(config: Config, specific2: Long): Config {
+    private fun lhdcConfig(config: Config, specific1: Long, specific2: Long): Config {
         val builder = BluetoothCodecConfig.Builder()
         CodecCompat.setType(builder, 7, config, true)
         return builder.setSampleRate(config.sampleRate).setBitsPerSample(config.bitsPerSample)
             .setChannelMode(config.channelMode).setCodecPriority(config.codecPriority)
-            .setCodecSpecific1(config.codecSpecific1).setCodecSpecific2(specific2)
+            .setCodecSpecific1(specific1).setCodecSpecific2(specific2)
             .setCodecSpecific3(config.codecSpecific3).setCodecSpecific4(config.codecSpecific4).build()
     }
 
-    private fun applyLhdcLatency(service: Any, device: BluetoothDevice, current: Config, toggled: Boolean) {
-        val method = preferenceMethod ?: return
+    private fun requestNativeLhdc(service: Any, device: BluetoothDevice, request: Config): Boolean {
+        val method = nativePreferenceMethod ?: return false
+        val receiver = nativeInterfaceRef.get() ?: service.profileField("mA2dpNativeInterface")
+            ?: service.profileField("mNativeInterface")
+            ?: service.profileField("mA2dpCodecConfig").profileField("mA2dpNativeInterface")
+            ?: return false
+        val argument: Any = if (method.parameterTypes[1].isArray) arrayOf(request) else request
+        return runCatching { method.invoke(receiver, device, argument) != false }
+            .onFailure { context.hookError("lhdc_native", it) }.getOrDefault(false)
+    }
+
+    private fun applyLhdcBitrate(service: Any, device: BluetoothDevice, current: Config, latencyToggled: Boolean) {
         val s = settings
-        if (!s.lhdcv5Supported || index(current) != 7) return lhdcAttempts.reset(device)
-        if (retired || (!toggled && !s.lowLatencyEnabled)) return
-        val specific2 = lhdcAttempts.request(device, current.codecSpecific2, s.lowLatencyEnabled) ?: return
-        val request = lhdcConfig(current, specific2)
+        if (retired || automaticLhdcRequest.get() != null) return
+        if (!s.lhdcv5Supported || index(current) != 7) {
+            lhdcAttempts.reset(device)
+            lhdcBitrateAttempts.reset(device)
+            return
+        }
+        // 同じ接続イベントで低遅延も変わる場合、古い構成からの二重要求で片方を消さない。
+        val specific1 = if (CodecPolicy.unlock(s, 7))
+            lhdcBitrateAttempts.request(device, current.codecSpecific1, s.lhdcBitrate) else null
+        val specific2 = if (latencyToggled || s.lowLatencyEnabled)
+            lhdcAttempts.request(device, current.codecSpecific2, s.lowLatencyEnabled) else null
+        if (specific1 == null && specific2 == null) return
+        val request = lhdcConfig(current, specific1 ?: current.codecSpecific1, specific2 ?: current.codecSpecific2)
         // 自動適用を手動選択として扱うと、別の接続先がアクティブになることがある。
         automaticLhdcRequest.set(request)
         try {
-            method.isAccessible = true
-            method.invoke(service, device, request)
-            context.diagnostic("lhdc_ll", "requested=${s.lowLatencyEnabled}")
+            val native = specific1 != null && requestNativeLhdc(service, device, request)
+            if (!native) {
+                val method = preferenceMethod ?: return
+                method.isAccessible = true
+                method.invoke(service, device, request)
+            }
+            if (specific1 != null) context.diagnostic("lhdc_bitrate", "requested=${s.lhdcBitrate} native=$native")
+            if (specific2 != null) context.diagnostic("lhdc_ll", "requested=${s.lowLatencyEnabled}")
         } finally {
             automaticLhdcRequest.remove()
         }
@@ -1305,10 +1356,12 @@ internal class A2dpHooks(
                 rebuildPreference(config, type, source, next, s)
             }
         } else null
-        val replacement = if (s.lowLatencyEnabled && s.lhdcv5Supported && type == 7 &&
-            !CodecPolicy.hasLhdcV5LlTag(config.codecSpecific2)) {
-            lhdcConfig(normalized ?: config, CodecPolicy.lhdcV5LowLatencySpecific2(config.codecSpecific2, true))
-        } else normalized
+        val specific1 = CodecPolicy.lhdcV5PreferenceSpecific1(s, type, config.codecSpecific1)
+        val specific2 = if (s.lowLatencyEnabled && s.lhdcv5Supported && type == 7 &&
+            !CodecPolicy.hasLhdcV5LlTag(config.codecSpecific2))
+            CodecPolicy.lhdcV5LowLatencySpecific2(config.codecSpecific2, true) else config.codecSpecific2
+        val replacement = if (specific1 != config.codecSpecific1 || specific2 != config.codecSpecific2)
+            lhdcConfig(normalized ?: config, specific1, specific2) else normalized
         val effectiveConfig = replacement ?: config
         val request = device?.let { CodecRequest(service, it, effectiveConfig, method, type) }
         val activate = request != null && active.isSuccess && device != active.getOrNull() &&
@@ -1451,7 +1504,7 @@ internal class A2dpHooks(
                     if (change != null || profilesChanged) publish(change, generation)
                 }
                 if (service != null && device != null) codecStatus.codecConfig?.let {
-                    applyLhdcLatency(service, device, it, false)
+                    applyLhdcBitrate(service, device, it, false)
                 }
             }.onFailure { context.hookError(id, it) }
             result

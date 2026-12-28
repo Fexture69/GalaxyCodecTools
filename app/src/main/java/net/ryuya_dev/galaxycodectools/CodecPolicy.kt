@@ -6,12 +6,17 @@ internal enum class SbcXqMode(val nativeCode: Int) {
     OFF(0), AUTO(1), MAX_3M(2), XQ_551(3), XQ_452(4),
 }
 
+internal enum class LhdcBitrate(val qualityIndex: Int) {
+    AUTO(9), MID_500(6), HIGH_900(7), HIGH_1000(8),
+}
+
 internal data class CodecSettings(
     val masterEnabled: Boolean = true,
     val unlockAptxAdaptive: Boolean = false,
     val unlockAptxLl: Boolean = false,
     val unlockAptxHd: Boolean = true,
     val unlockLhdcv5: Boolean = true,
+    val lhdcBitrate: LhdcBitrate = LhdcBitrate.AUTO,
     val unlockOpus: Boolean = false,
     val offloadAptxHd: Boolean = true,
     val offloadAac: Boolean = false,
@@ -70,7 +75,46 @@ internal class LhdcLatencyAttempts<D : Any> {
     }
 }
 
+internal class LhdcBitrateAttempts<D : Any> {
+    private val targets = mutableMapOf<D, LhdcBitrate>()
+
+    @Synchronized fun reset(device: D? = null) {
+        if (device == null) targets.clear() else targets.remove(device)
+    }
+
+    @Synchronized fun request(device: D, current: Long, target: LhdcBitrate): Long? {
+        val previous = targets[device]
+        if (previous == target) return null
+        val quality = CodecPolicy.lhdcV5QualityIndex(current)
+        // 既定の自動設定では未指定のまま接続できる。固定値から自動に戻すときは明示的に送る。
+        if (quality == target.qualityIndex || (target == LhdcBitrate.AUTO && quality == null && previous == null)) {
+            targets.remove(device)
+            return null
+        }
+        // 上限が 400 kbps の機器が低い値を返しても、切断か目標変更まで再要求しない。
+        targets[device] = target
+        return CodecPolicy.lhdcV5QualitySpecific1(target, current)
+    }
+}
+
 internal object CodecPolicy {
+    const val LHDCV5_QUALITY_TAG = 0x8000L
+    const val LHDCV5_QUALITY_TAG_MASK = 0xC000L
+
+    // 純正と同様にタグと下位 8 ビットだけを更新し、他の機能の設定を残す。
+    private const val LHDCV5_QUALITY_MASK = LHDCV5_QUALITY_TAG_MASK or 0xffL
+
+    fun lhdcV5QualitySpecific1(bitrate: LhdcBitrate, current: Long = 0L) =
+        (current and LHDCV5_QUALITY_MASK.inv()) or LHDCV5_QUALITY_TAG or bitrate.qualityIndex.toLong()
+
+    fun lhdcV5QualityIndex(specific1: Long): Int? =
+        if (specific1 and LHDCV5_QUALITY_TAG_MASK == LHDCV5_QUALITY_TAG) (specific1 and 0xffL).toInt() else null
+
+    fun lhdcV5PreferenceSpecific1(s: CodecSettings, type: Int, current: Long): Long =
+        if (type == 7 && unlock(s, type) && s.lhdcBitrate != LhdcBitrate.AUTO &&
+            (current and LHDCV5_QUALITY_MASK == 0L || lhdcV5QualityIndex(current) == LhdcBitrate.AUTO.qualityIndex))
+            lhdcV5QualitySpecific1(s.lhdcBitrate, current) else current
+
     const val LHDCV5_LL_TAG = 0x5C000000L
     const val LHDCV5_LL_MASK = 0xFF000001L
 

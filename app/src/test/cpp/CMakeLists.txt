@@ -6,7 +6,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
 find_package(JNI REQUIRED)
 set(native_dir ../../main/cpp)
-foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest ElfScannerTest SbcXqCodecTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
+foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest ElfScannerTest Lhdcv5RuntimePatchTest
+        SbcXqCodecTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE ${native_dir})
     target_compile_features(${test} PRIVATE cxx_std_20)
@@ -14,11 +15,17 @@ foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest ElfScannerTest SbcXq
     add_test(NAME ${test} COMMAND ${test})
 endforeach()
 target_sources(ElfScannerTest PRIVATE ${native_dir}/ElfScanner.cpp)
+target_sources(Lhdcv5RuntimePatchTest PRIVATE ${native_dir}/Lhdcv5RuntimePatch.cpp ${native_dir}/ElfScanner.cpp)
 target_sources(AptxAdaptiveCodecTest PRIVATE ${native_dir}/AptxAdaptiveCodec.cpp)
 target_sources(AptxLlCodecTest PRIVATE ${native_dir}/AptxLlCodec.cpp)
 # プロセス内のレイアウトが一度だけ確定するため、旧 ABI は別に実行する。
 add_test(NAME AptxLlLegacyTest COMMAND AptxLlCodecTest legacy)
-target_sources(SinkCodecTest PRIVATE ${native_dir}/AptxLlCodec.cpp ${native_dir}/AptxAdaptiveCodec.cpp ${native_dir}/ElfScanner.cpp)
+target_sources(SinkCodecTest PRIVATE ${native_dir}/AptxLlCodec.cpp ${native_dir}/AptxAdaptiveCodec.cpp
+    ${native_dir}/ElfScanner.cpp ${native_dir}/Lhdcv5RuntimePatch.cpp)
 target_include_directories(SinkCodecTest PRIVATE ${JNI_INCLUDE_DIRS})
 target_sources(AacSinkDecoderTest PRIVATE ${native_dir}/AacSinkDecoder.cpp)
 target_include_directories(AacSinkDecoderTest PRIVATE fakes)
+# 手元に検証対象がある場合だけ、読み取り専用の実機照合を追加する。
+if(GCT_S26_JNI)
+    add_test(NAME Lhdcv5SnapdragonTest COMMAND Lhdcv5RuntimePatchTest "${GCT_S26_JNI}")
+endif()

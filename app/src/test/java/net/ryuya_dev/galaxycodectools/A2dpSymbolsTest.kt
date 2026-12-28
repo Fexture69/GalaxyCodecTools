@@ -12,6 +12,18 @@ import org.junit.Test
 import java.lang.reflect.Executable
 
 class A2dpSymbolsTest {
+    private class NativeInterface {
+        fun setCodecConfigPreference(device: BluetoothDevice, config: BluetoothCodecConfig) = Unit
+        fun setCodecConfigPreference(device: BluetoothDevice, configs: Array<BluetoothCodecConfig>) = true
+    }
+
+    @Test fun nativePreferencePrefersArrayAndAllowsServiceFallback() {
+        val method = NativeInterface::class.java.getDeclaredMethod("setCodecConfigPreference",
+            BluetoothDevice::class.java, Array<BluetoothCodecConfig>::class.java)
+        assertEquals(method, symbols.nativeCodecPreference())
+        assertEquals(null, A2dpSymbols(javaClass.classLoader!!).nativeCodecPreference())
+    }
+
     private interface Source<T> {
         fun getSupportedCodecTypes(): T
     }
@@ -163,6 +175,7 @@ class A2dpSymbolsTest {
             override fun loadClass(name: String): Class<*> = throw NoClassDefFoundError(name)
         })
         assertEquals(null, missing.allowLowLatencyAudio())
+        assertEquals(null, missing.nativeCodecPreference())
         assertTrue(missing.updateLowLatencyAudioSupportCallers().isEmpty())
         assertEquals(null, missing.getAdapterService())
         assertEquals(null, missing.currentPeerCodec())
@@ -210,6 +223,7 @@ class A2dpSymbolsTest {
 
     private val symbols = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
         override fun loadClass(name: String): Class<*> = when (name) {
+            "com.android.bluetooth.a2dp.A2dpNativeInterface" -> NativeInterface::class.java
             "com.android.bluetooth.a2dp.A2dpServiceBinder" -> ServiceBinder::class.java
             "com.android.bluetooth.btservice.AdapterService" -> Adapter::class.java
             "com.android.bluetooth.a2dp.A2dpService" -> Service::class.java

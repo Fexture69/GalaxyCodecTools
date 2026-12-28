@@ -1,0 +1,4 @@
+<resources>
+    <string name="license_documents_title">许可证与致谢</string>
+    <string name="license_cannot_read">无法打开此条目。</string>
+</resources>

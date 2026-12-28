@@ -172,7 +172,7 @@ internal class SettingsCodecDialogHooks(
             .mapNotNull { CodecCompat.option(it, adaptive, aptxLl)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
         val ui = symbols.uiContext(pref) ?: context
-        val japanese = ui.resources.configuration.locales[0]?.language == "ja"
+        val language = ui.resources.configuration.locales[0]?.language
         val plan = SettingsCodecListPolicy.buildPlan(
             localCodecs = local + supported.filterNot { (id, _) ->
                 !aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL
@@ -181,7 +181,7 @@ internal class SettingsCodecDialogHooks(
             activeCodec = status?.codecConfig?.let { CodecCompat.option(it, adaptive, aptxLl) },
             hdAudioEnabled = hd,
             deviceConnected = status != null,
-            unsupportedSuffix = if (japanese) "（非対応）" else "(Unsupported)",
+            unsupportedSuffix = SettingsCodecListPolicy.unsupportedSuffix(language),
         )
         if (plan.entries.isEmpty()) return skip("updateState", "empty")
         applyPlan(pref, plan)
