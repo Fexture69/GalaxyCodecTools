@@ -817,6 +817,7 @@ class MainActivity : AppCompatActivity() {
         for (entry in CodecCatalog.entries) {
             if (entry.domain != CodecDomain.A2DP) continue
             val index = entry.index ?: continue
+            if (E2sProfile.active && (index == 5 || index == 10)) continue
             val field = TextInputLayout(this)
             field.hint = entry.name.substringBefore(" /")
             val input = TextInputEditText(field.context).apply {
@@ -1200,6 +1201,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkCompanionUpdate(automatic: Boolean) {
+        if (E2sProfile.active) return
         if (CompanionSession.operation.value != null || (automatic && CompanionSession.autoUpdateAttempted)) return
         val props = SnapdragonGuard.properties()
         val state = companionInstallState(props, modulePending)
@@ -1622,7 +1624,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun diagnostics() {
-        val updateAdsp = adspTelemetryCard()
+        val updateAdsp = if (E2sProfile.active) null else adspTelemetryCard()
         val hardware = card(R.string.hardware).reportText()
         val routing = card(R.string.audio_routing).reportText()
         val sbcXq = card(R.string.sbc_xq_title).reportText()
@@ -1642,10 +1644,10 @@ class MainActivity : AppCompatActivity() {
             restart.isEnabled = CompanionSession.operation.value == null
             val data = report.status
             val props = deviceProperties(report)
-            updateAdsp(props)
+            updateAdsp?.invoke(props)
             val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
             hardware.text = DiagnosticText.clean(listOf(
-                getString(if (compatible) R.string.supported else R.string.unsupported),
+                getString(if (E2sProfile.active) R.string.e2s_profile else if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report, props),
                 props.summary(),
@@ -1717,6 +1719,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine("moduleVersionCode=${report.moduleVersionCode} (app=${BuildConfig.VERSION_CODE})")
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
+                if (E2sProfile.active) appendLine("profile=e2s-ezk1-software")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")

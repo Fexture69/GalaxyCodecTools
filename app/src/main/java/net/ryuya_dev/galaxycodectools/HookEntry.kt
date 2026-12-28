@@ -153,7 +153,11 @@ internal class NativeBridge(val loader: ClassLoader) {
     }
 
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
-    fun load() { bindings.getMethod("load").invoke(null) }
+    fun load() {
+        bindings.getMethod("load").invoke(null)
+        runCatching { configureE2sProfile?.invoke(null, E2sProfile.active) }
+            .onFailure { hookWarning("configureE2sProfile", it) }
+    }
     fun setSbcXqMode(mode: SbcXqMode) {
         runCatching { configureSbcXq?.invoke(null, mode.nativeCode) }
             .onFailure { hookWarning("configureSbcXq", it) }
@@ -261,7 +265,7 @@ class HookEntry : XposedModule() {
         val detail = if (context.packageName == SETTINGS) {
             "companion=${SnapdragonGuard.companionState(props).name.lowercase()}(${SnapdragonGuard.companionVersionCode(props)})"
         } else props.summary()
-        context.diagnostic("SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
+        context.diagnostic(if (E2sProfile.active) "E2sProfile" else "SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
     }
 
     private fun withApplication(target: String, action: (Application) -> Unit) {
@@ -327,14 +331,15 @@ class HookEntry : XposedModule() {
         val context = pending.app
         val loader = pending.loader
         val props = SnapdragonGuard.properties()
-        val supported = SnapdragonGuard.supported(props)
+        val snapdragon = SnapdragonGuard.supported(props)
+        val supported = E2sProfile.active || snapdragon
         fun stop(reason: String, detail: String = "") {
             context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
             if (context.packageName == SETTINGS) return context.reportSettings(reason)
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
                 moduleVersionCode = BuildConfig.VERSION_CODE,
-                snapdragonSupported = supported, properties = props.summary()).bundle())
+                snapdragonSupported = snapdragon, properties = props.summary()).bundle())
         }
         val data = if (supported) context.readConfiguration() else null
         if (supported && data == null) {
@@ -509,7 +514,7 @@ class HookEntry : XposedModule() {
             }
             when (param.processName) {
                 SETTINGS -> {
-                    check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
+                    check(E2sProfile.active || SnapdragonGuard.supported(SnapdragonGuard.properties()))
                     @Suppress("UNCHECKED_CAST")
                     val flags = saved[3] as WeakHashMap<Any, BooleanArray>
                     val initial = context.readConfiguration()?.let { DialogCodecTypes.read(it::getBoolean) }
