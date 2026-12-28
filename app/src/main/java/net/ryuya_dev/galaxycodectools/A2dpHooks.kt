@@ -78,9 +78,13 @@ internal data class CodecDiagnostic(
     fun selectable() = "$index:$name:$sampleRate:$channelMode"
 }
 
+internal fun effectiveSbcXqMode(requested: SbcXqMode, status: String): SbcXqMode =
+    if (status.contains("sbc_xq_ready=1") && status.contains("sbc_xq_sw_ready=1")) requested else SbcXqMode.OFF
+
 internal fun nativeStateSignature(status: String): String = buildString {
     append(status.substringBefore(';'))
-    for (key in listOf(";aptx_ad_ready=", ";ad_fail_step=", ";aptx_ll_ready=", ";ll_fail_step=")) {
+    for (key in listOf(";aptx_ad_ready=", ";ad_fail_step=", ";aptx_ll_ready=", ";ll_fail_step=",
+            ";sbc_xq_ready=", ";sbc_xq_hal_ready=", ";sbc_xq_sw_ready=")) {
         append(key).append(status.substringAfter(key, "").substringBefore(';'))
     }
 }
@@ -642,11 +646,13 @@ internal class A2dpHooks(
             unlockAptxLl = next.unlockAptxLl && status.contains("aptx_ll_ready=1"),
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
+            sbcXqMode = effectiveSbcXqMode(next.sbcXqMode, status),
         )
         // 初期化が遅れている場合だけ、純正の初期化経路で設定を読み直さず対応状況を確認する。
         awaitingNative = next.masterEnabled && (!effectiveSettings.masterEnabled ||
             (next.unlockAptxAdaptive && !effectiveSettings.unlockAptxAdaptive) ||
-            (next.unlockAptxLl && !effectiveSettings.unlockAptxLl))
+            (next.unlockAptxLl && !effectiveSettings.unlockAptxLl) ||
+            (next.sbcXqActive && effectiveSettings.sbcXqMode == SbcXqMode.OFF))
         if (!changed && settings == effectiveSettings && lastEffective != null) return true
         if (settings != effectiveSettings) reports.advance()
         applySettings(effectiveSettings)
@@ -669,6 +675,8 @@ internal class A2dpHooks(
                 "opus=${flag(requested.unlockOpus, masterEnabled && unlockOpus)} " +
                 "aacOffload=${flag(requested.offloadAac, masterEnabled && offloadAac)} " +
                 "ldacOffload=${flag(requested.offloadLdac, masterEnabled && offloadLdac)} " +
+                "sbcXq=${if (sbcXqActive) sbcXqMode else SbcXqMode.OFF} " +
+                "sbcSw=${flag(requested.sbcXqActive, sbcXqActive)} " +
                 "sink=${flag(requested.a2dpSinkMode, sinkEnabled)} preset=$preset"
         }
         if (effective != lastEffective) {

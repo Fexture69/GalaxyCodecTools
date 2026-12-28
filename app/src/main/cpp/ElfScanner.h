@@ -36,6 +36,14 @@ struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
   // 診断専用。未検出でも本体の判定には影響させない。
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
+  // SBC XQ の任意フック。送信側の構造体を特定できた場合だけ設定を書き換える。
+  Address sbcSetCodecConfig{};
+  uint32_t sbcOtaCodecConfigOff{}, sbcIsSourceOff{};
+  Address sbcEncoderInit{};
+  bool hasSbcSetCodecConfig() const {
+    return sbcSetCodecConfig && sbcOtaCodecConfigOff >= 0x100 && sbcOtaCodecConfigOff <= 0x400 &&
+        sbcIsSourceOff > sbcOtaCodecConfigOff && sbcIsSourceOff <= 0x400;
+  }
   // プロパティ参照の解決結果は必須マスクから独立させる。
   Address sysPropOptionalBool{}, osiPropGetBool{};
   // LE Audio の照合は任意。両方の要素サイズを確認できた場合だけ使用する。
@@ -95,6 +103,8 @@ struct AptxAdaptiveTargets {
   uint32_t halTransportOff{}, halAudioTagOff{}, halTransportAudioTagOff{};
   bool hasLdacLayout() const { return halTransportOff > 0 && halTransportAudioTagOff == 0x78; }
   uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
+  static constexpr uint32_t halConfigBit = 1u << 13;
+  bool hasHalConfig() const { return a2dpCodecToHalConfig && !(aptxAdConflictMask & halConfigBit); }
   static constexpr size_t hookCount = 19;
   static constexpr uint32_t required = (1u << (hookCount + 1)) - 1;
   // ソフトウェア再生では HAL 変換、オフロード開始、AVDTP の展開を必要としない。

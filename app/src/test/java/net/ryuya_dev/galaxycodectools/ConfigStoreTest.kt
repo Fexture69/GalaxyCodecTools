@@ -6,6 +6,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun sbcXqSettingsDefaultOffAndRoundTripAcrossAllModes() {
+        val values = mutableMapOf<String, Any>()
+        fun read() = readCodecSettings(
+            { key, default -> values[key] as? Boolean ?: default }, values["preset"] as? String,
+            { key, default -> values[key] as? Int ?: default }, sbcXqModeName = values["sbcXqMode"] as? String,
+        )
+        val defaults = read()
+        assertEquals(SbcXqMode.OFF, defaults.sbcXqMode)
+        for (mode in SbcXqMode.entries) {
+            val saved = defaults.copy(sbcXqMode = mode)
+            values.clear()
+            saved.writeSettings(values::set, values::set, values::set)
+            assertEquals(mode.name, values["sbcXqMode"])
+            assertFalse("sbcXqForceSoftware" in values)
+            assertEquals(saved, read())
+            // 旧版でソフトウェア処理を無効にしていても、XQ 有効時は必ず SBC のオフロードを止める。
+            values["sbcXqForceSoftware"] = false
+            assertEquals(saved, read())
+            assertEquals(mode == SbcXqMode.OFF, CodecPolicy.isOffloadSupportedCodec(read(), CodecPolicy.CODEC_SBC, true))
+        }
+        values["sbcXqMode"] = "future_mode"
+        values["sbcXqForceSoftware"] = true
+        assertEquals(SbcXqMode.OFF, read().sbcXqMode)
+        assertFalse(read().sbcXqActive)
+    }
+
     @Test fun extensionsDefaultOffAndRoundTripWithIndependentMasterGates() {
         val values = mutableMapOf<String, Any>()
         fun read() = readCodecSettings(
@@ -101,7 +127,7 @@ class ConfigStoreTest {
         assertEquals("crash_guard", blocked.forStorage(previous).systemState)
         assertTrue(blocked.needsWrite(previous))
         assertEquals(SYSTEM_AUDIO_STATE_LIMIT,
-            bluetooth.copy(systemState = "x".repeat(300)).forStorage(previous).systemState.length)
+            bluetooth.copy(systemState = "x".repeat(SYSTEM_AUDIO_STATE_LIMIT + 1)).forStorage(previous).systemState.length)
     }
 
     @Test fun aptxLlDefaultsToOffAndRetainsItsOwnPriority() {

@@ -27,6 +27,7 @@ internal object DiagnosticReportBuilder {
             "unlockAptxLl" to unlockAptxLl,
             "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
+            "sbcXqMode" to sbcXqMode.name,
             "preset" to preset.name, "custom" to custom.toSortedMap(),
             "a2dpSinkMode" to a2dpSinkMode, "unlockSinkOpus" to unlockSinkOpus,
             "unlockSinkAac" to unlockSinkAac, "sinkEnabled" to sinkEnabled,

@@ -622,7 +622,7 @@ bool returnsOptionalBool(const Image &image, Address start) {
   return false;
 }
 
-bool invalidatesLeAudioRegister(uint32_t op, unsigned reg) {
+bool invalidatesRegister(uint32_t op, unsigned reg) {
   // 空配列などを除外する条件分岐は、分岐しない経路のレジスタを変更しない。
   if ((op & 0xff000010) == 0x54000000 ||
       (op & 0x7e000000) == 0x34000000 ||
@@ -646,7 +646,7 @@ bool loadsOverride(Range segment, Address pc) {
       if (!part || ((op >> 5) & 0xffff) != parts[part] || (seen & (1u << part))) return false;
       seen |= 1u << part;
       if (seen == 0xe) return true;
-    } else if (invalidatesLeAudioRegister(op, reg) || isPrologue(segment, pc + offset)) {
+    } else if (invalidatesRegister(op, reg) || isPrologue(segment, pc + offset)) {
       return false;
     }
   }
@@ -712,7 +712,7 @@ bool hasEncodingContextFields(Range fn) {
 Address previousDefinition(Range fn, Address pc, unsigned reg) {
   while (pc > fn.start) {
     const auto op = word(pc -= 4);
-    if (invalidatesLeAudioRegister(op, reg)) return pc;
+    if (invalidatesRegister(op, reg)) return pc;
   }
   return 0;
 }
@@ -753,7 +753,7 @@ size_t leAudioStride(Range fn, Address shiftPc) {
       if (!next || next > (0x1000u >> shift) || (factor && factor != next)) return 0;
       factor = next;
     }
-    if (invalidatesLeAudioRegister(op, reg)) break;
+    if (invalidatesRegister(op, reg)) break;
   }
   const auto stride = (factor ? factor : 1) << shift;
   // ポインタを進める ADD と照合する。文字列アドレスを作る ADRP + ADD は除外する。
@@ -838,7 +838,119 @@ Address findLeAudioEncodingMetadata(const Image &image) {
   return candidate.unique();
 }
 
+namespace {
+// 既存の文字列走査に相乗りし、SBC の候補だけを必須マスクと独立に集計する。
+struct SbcScan {
+  Candidate config{}, fallback{}, update{};
+  Address updateLog{};
+
+  void observe(Range segment, Address pc, std::string_view label) {
+    Candidate *candidate;
+    if (label == "min/max bitpool: source caps min/max = 0x{:x}/0x{:x} sink info min/max = 0x{:x}/0x{:x}"
+                 "result min/max = 0x{:x}/0x{:x}") candidate = &config;
+    else if (label == "cannot match min/max bitpool: local caps min/max = 0x{:x}/0x{:x} peer info min/max = 0x{:x}/0x{:x}")
+      candidate = &fallback;
+    else if (label == "MTU={}, peer_mtu={} min_bitpool={} max_bitpool={}") candidate = &update;
+    else return;
+    for (auto at = pc; at > segment.start && pc - at < 0x4000;) {
+      if (!isPrologue(segment, at -= 4)) continue;
+      candidate->record(at);
+      if (candidate == &update && !updateLog) updateLog = pc;
+      return;
+    }
+  }
+
+  void findSbcSetCodecConfig(const Image &image, Targets &out) const {
+    const auto start = config.value ? config.unique() : fallback.unique();
+    if (!start) return;
+    const auto fn = functionRange(image, start, 0x200);
+    Candidate ota{}, source{};
+    for (auto pc = start; fn.contains(pc, 4); pc += 4) {
+      const auto op = word(pc);
+      if (branch(pc) || isReturn(op)) break;
+      const auto reg = op & 31;
+      if ((op & ~31u) != 0xaa0003e0 || !reg || reg == 31) continue;
+      // 同一の this から導かれた三つの配列だけを使う。呼び出しをまたぐ退避レジスタも追跡する。
+      std::array<uint32_t, 64> offsets{}, loads{};
+      size_t count = 0, loadCount = 0;
+      for (auto p = pc + 4; fn.contains(p, 4); p += 4) {
+        const auto insn = word(p);
+        if (isReturn(insn)) break;
+        if (branch(p) || (insn & 0xfffffc1f) == 0xd63f0000) {
+          if (reg < 19) break;
+          continue;
+        }
+        if (((insn >> 5) & 31) == reg) {
+          const auto off = (insn >> 10) & 0xfff;
+          if ((insn & 0xffc00000) == 0x91000000 && count < offsets.size())
+            offsets[count++] = off;
+          if ((insn & 0xffc00000) == 0x39400000 && off <= 0x400 && loadCount < loads.size())
+            loads[loadCount++] = off;
+        }
+        if (invalidatesRegister(insn, reg)) break;
+      }
+      const auto has = [&](uint32_t off) {
+        return std::find(offsets.begin(), offsets.begin() + count, off) != offsets.begin() + count;
+      };
+      for (size_t i = 0; i < count; ++i) {
+        const auto base = offsets[i];
+        if (base < 0x100 || base > 0x400 || !has(base + avdtCodecSize) || !has(base + 2 * avdtCodecSize))
+          continue;
+        ota.record(base);
+        for (size_t j = 0; j < loadCount; ++j)
+          if (loads[j] > base + 2 * avdtCodecSize) source.record(loads[j]);
+      }
+    }
+    if (!ota.unique() || !source.unique()) return;
+    out.sbcSetCodecConfig = start;
+    out.sbcOtaCodecConfigOff = ota.unique();
+    out.sbcIsSourceOff = source.unique();
+  }
+
+  // 引数先頭の周波数とチャンネルモードを半ワードで読むことを確認する。
+  static bool readsEncoderParams(const Image &image, Address target) {
+    const auto fn = functionRange(image, target, 0x60);
+    bool rate = false, mode = false;
+    for (auto pc = fn.start; fn.contains(pc, 4); pc += 4) {
+      const auto op = word(pc);
+      rate |= (op & ~31u) == 0x79400000;
+      mode |= (op & ~31u) == 0x79400400;
+      if (rate && mode) return true;
+      if (isBti(op) || op == paciasp || op == saveShadowCallStack) continue;
+      if (isReturn(op) || invalidatesRegister(op, 0)) break;
+    }
+    return false;
+  }
+
+  void findSbcEncoderInit(const Image &image, Targets &out) const {
+    if (!update.unique()) return;
+    const auto fn = functionRange(image, update.unique(), 0x4000);
+    const auto addsToX0 = [](uint32_t op) { return (op & 0xffc0001f) == 0x91000000; };
+    Candidate init{};
+    Address previous = 0;
+    for (auto pc = fn.start + 4; fn.contains(pc, 4); pc += 4) {
+      const auto target = branch(pc);
+      if (!target) {
+        if ((word(pc) & 0xfffffc1f) == 0xd63f0000) previous = 0;
+        continue;
+      }
+      // ログ関数も連続して呼ばれるため、必ず呼び出し先の引数の読み方を照合する。
+      const bool repeated = target == previous;
+      previous = pc > updateLog ? target : 0;
+      if (fn.contains(target, 4) || !image.isCode(target)) continue;
+      if (!readsEncoderParams(image, target)) continue;
+      const auto prev = word(pc - 4);
+      const bool argument = addsToX0(prev) ||
+          (pc >= fn.start + 8 && !invalidatesRegister(prev, 0) && addsToX0(word(pc - 8)));
+      if (repeated || argument) init.record(target);
+    }
+    out.sbcEncoderInit = init.unique();
+  }
+};
+}
+
 Targets resolve(const Image &image) {
+  SbcScan sbc{};
   Candidate parser{}, builder{}, rejection{}, response{};
   Candidate preferredMatch{};
   PropertyCalls voice{}, extension{};
@@ -865,6 +977,7 @@ Targets resolve(const Image &image) {
       const Address data = direct ? pc + adrOffset(op) : dataAddress(segment, pc, addPc);
       if (!data) continue;
       const auto label = constant(image, data);
+      sbc.observe(segment, pc, label);
       if (label == aptxVoiceKey) voice.observe(image, segment, direct ? pc : addPc);
       if (label == leCodecExtKey) extension.observe(image, segment, direct ? pc : addPc);
       if (start) {
@@ -996,6 +1109,16 @@ Targets resolve(const Image &image) {
   result.leAudioContextOverride = contextTarget(findLeAudioContextOverride(image));
   const auto encoding = contextTarget(findLeAudioEncodingMetadata(image));
   if (encoding != result.leAudioContextOverride) result.leAudioEncodingMetadata = encoding;
+  sbc.findSbcSetCodecConfig(image, result);
+  sbc.findSbcEncoderInit(image, result);
+  const auto sbcTarget = [&](Address address) {
+    if (address == result.leAudioContextOverride || address == result.leAudioEncodingMetadata) return Address{};
+    return contextTarget(address);
+  };
+  result.sbcSetCodecConfig = sbcTarget(result.sbcSetCodecConfig);
+  result.sbcEncoderInit = sbcTarget(result.sbcEncoderInit);
+  if (result.sbcSetCodecConfig == result.sbcEncoderInit) result.sbcSetCodecConfig = result.sbcEncoderInit = 0;
+  if (!result.sbcSetCodecConfig) result.sbcOtaCodecConfigOff = result.sbcIsSourceOff = 0;
   return result;
 }
 
@@ -1011,6 +1134,7 @@ enum AdaptiveBit : size_t {
   OffloadFailure, StartBusy, TransportUpdate, UnsupportedCodec
 };
 static_assert(UnsupportedCodec < 64);
+static_assert(AptxAdaptiveTargets::halConfigBit == (1u << HalConfig));
 static_assert(AptxAdaptiveTargets::llRequired == (AptxAdaptiveTargets::required &
     ~((1u << HalConfig) | (1u << Offload) | (1u << AvdtPrs) | (1u << AvdtBld))));
 static_assert(Factory == 17 && Count == AptxAdaptiveTargets::hookCount + 1);

@@ -590,6 +590,35 @@ class MainActivity : AppCompatActivity() {
         return panel.bindControls(controls)
     }
 
+    private fun sbcXqOption(mode: SbcXqMode) = when (mode) {
+        SbcXqMode.OFF -> R.string.sbc_xq_off to R.string.sbc_xq_off_summary
+        SbcXqMode.AUTO -> R.string.sbc_xq_auto to R.string.sbc_xq_auto_summary
+        SbcXqMode.MAX_3M -> R.string.sbc_xq_max to R.string.sbc_xq_max_summary
+        SbcXqMode.XQ_551 -> R.string.sbc_xq_551 to R.string.sbc_xq_551_summary
+        SbcXqMode.XQ_452 -> R.string.sbc_xq_452 to R.string.sbc_xq_452_summary
+    }
+
+    private fun LinearLayout.sbcXqControls() {
+        subheading(R.string.sbc_xq_title)
+        val group = RadioGroup(context)
+        addView(group, -1, -2)
+        for (mode in SbcXqMode.entries) {
+            val (title, summary) = sbcXqOption(mode)
+            val radio = MaterialRadioButton(context).apply {
+                id = View.generateViewId()
+                setText(title)
+                minHeight = dp(48)
+                isChecked = settings.sbcXqMode == mode
+                setOnClickListener { save(settings.copy(sbcXqMode = mode)) }
+            }
+            group.addView(radio, -1, -2)
+            group.label(getString(summary), M.style.TextAppearance_Material3_BodySmall).apply {
+                setPaddingRelative(dp(40), 0, dp(4), dp(8))
+                setOnClickListener { radio.performClick() }
+            }
+        }
+    }
+
     private fun playbackTuningCard(hd: MaterialSwitch): (Boolean) -> Unit {
         val panel = card(R.string.playback_tuning)
         val controls = panel.childColumn()
@@ -607,6 +636,8 @@ class MainActivity : AppCompatActivity() {
             R.string.ultra_low_latency_hint, settings.ultraLowLatencyMode) {
             save(settings.copy(ultraLowLatencyMode = it))
         }
+        controls.divider()
+        controls.sbcXqControls()
         controls.divider()
         controls.subheading(R.string.offload)
         controls.label(getString(R.string.offload_hint)).apply {
@@ -626,6 +657,7 @@ class MainActivity : AppCompatActivity() {
             fast.text to R.string.fast_sample_rate_hint,
             lowLatency.text to R.string.low_latency_hint,
             ultraLowLatency.text to R.string.ultra_low_latency_hint,
+            getString(R.string.sbc_xq_title) to R.string.sbc_xq_details,
             ldac.text to R.string.offload_ldac,
         ))
         return panel.bindControls(controls) { available ->
@@ -766,6 +798,7 @@ class MainActivity : AppCompatActivity() {
         if (requestRefresh().isFailure) return
         if (showMessage) {
             message(when {
+                "sbcXqMode" in changes -> R.string.sbc_xq_saved
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
                 LE_AUDIO_CODEC_EXTENSION_KEY in changes || "leAudioUnlockOpus" in changes ||
                     ("leAudioEnabled" in changes && next.leAudioUnlockOpus) -> R.string.le_audio_offload_saved
@@ -960,7 +993,7 @@ class MainActivity : AppCompatActivity() {
                 .onFailure { message(R.string.diagnostic_save_failed) }
         }
         panel.button(R.string.diagnostic_share) { shareReport() }
-        panel.button(R.string.copy) {
+        panel.button(R.string.diagnostic_copy) {
             diagnosticTask(R.string.diagnostic_copy_failed, ::fullReport) { report ->
                 requireNotNull(getSystemService(ClipboardManager::class.java))
                     .setPrimaryClip(ClipData.newPlainText(title, report))
@@ -1374,10 +1407,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sbcXqDiagnostics(data: Map<String, String>): String {
+        val code = data["sbc_xq_mode"]?.toIntOrNull()
+        val mode = SbcXqMode.entries.find { it.nativeCode == code } ?: return getString(R.string.unknown)
+        fun hook(key: String) = getString(when (data[key]) {
+            "1" -> R.string.installed
+            "0" -> R.string.missing
+            else -> R.string.unknown
+        })
+        fun measured(key: String) = data[key]?.takeIf { (it.toIntOrNull() ?: 0) > 0 }
+        val reason = if (data["sbc_xq_fb"] == "1") "auto_fallback" else data["sbc_xq_reason"]
+        return buildList {
+            add(getString(R.string.sbc_xq_mode_state, getString(sbcXqOption(mode).first)))
+            add(getString(R.string.sbc_xq_hook_state, hook("sbc_xq_ready"), hook("sbc_xq_hal_ready"),
+                hook("sbc_xq_sw_ready")))
+            if (mode != SbcXqMode.OFF) {
+                add(getString(when (reason) {
+                    "applied" -> R.string.sbc_xq_applied
+                    "auto_fallback" -> R.string.sbc_xq_rejected
+                    "peer_no_dual" -> R.string.sbc_xq_no_dual
+                    "peer_bitpool_too_low", "min_exceeds_target" -> R.string.sbc_xq_incompatible_pool
+                    "mono_selected" -> R.string.sbc_xq_mono
+                    "unsupported_rate", "unsupported_frame" -> R.string.sbc_xq_incompatible_format
+                    "invalid_ie", "config_failed" -> R.string.sbc_xq_failed
+                    else -> R.string.sbc_xq_waiting
+                }))
+                add(getString(R.string.sbc_xq_pool_state, measured("sbc_xq_peer_max_bp") ?: "—",
+                    measured("sbc_xq_target_bp") ?: "—"))
+                val softwareBp = measured("sbc_xq_sw_bp")
+                val kbps = measured("sbc_xq_kbps")
+                if (softwareBp != null) {
+                    add(getString(R.string.sbc_xq_software_state, softwareBp, kbps ?: "—"))
+                } else if (kbps != null) {
+                    add(getString(R.string.sbc_xq_rate_state, kbps))
+                }
+                val halBp = measured("sbc_xq_hal_bp")
+                val mtu = measured("sbc_xq_hal_mtu")
+                if (halBp != null || mtu != null) {
+                    add(getString(R.string.sbc_xq_hal_state, halBp ?: "—", mtu ?: "—"))
+                }
+            }
+            add(getString(R.string.sbc_xq_hits, data["sbc_xq_hits"] ?: "—", data["sbc_xq_hal_hits"] ?: "—",
+                data["sbc_xq_sw_hits"] ?: "—", data["sbc_xq_rej_hits"] ?: "—"))
+        }.joinToString("\n")
+    }
+
     private fun diagnostics() {
         val updateAdsp = adspTelemetryCard()
         val hardware = card(R.string.hardware).reportText()
         val routing = card(R.string.audio_routing).reportText()
+        val sbcXq = card(R.string.sbc_xq_title).reportText()
         val native = card(R.string.native_hooks).reportText()
         val host = card(R.string.snapshot).reportText()
         content.button(R.string.refresh) {
@@ -1407,6 +1486,7 @@ class MainActivity : AppCompatActivity() {
                 getString(R.string.hfp_state, stateLines(report.hfpState)),
                 getString(R.string.le_audio_state, stateLines(report.leAudioState)),
             ).joinToString("\n\n")
+            sbcXq.text = sbcXqDiagnostics(data)
             native.text = buildString {
                 appendLine(companionStatus(props))
                 appendLine(qhsStatus(props))

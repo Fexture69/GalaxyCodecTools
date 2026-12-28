@@ -1,10 +1,13 @@
 package net.ryuya_dev.galaxycodectools
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.os.Bundle
 import android.os.Handler
 import android.os.Message
 import android.os.SystemClock
+import android.util.Pair as AndroidPair
 import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.ref.WeakReference
@@ -26,6 +29,8 @@ private const val ATTRIBUTION = "android.content.AttributionSource"
 private const val BINDER = "android.os.IBinder"
 private const val SEND_ID = "system.AudioDeviceBroker.sendIILMsg"
 private const val CONFIG_ID = "system.AudioDeviceInventory.onBluetoothDeviceConfigChange"
+private const val AVAILABLE_ID = "system.AudioDeviceInventory.makeA2dpDeviceAvailable"
+private const val BT_CODEC_ID = "system.BtHelper.getCodec"
 private const val MUTE_ID = "system.AudioDeviceBroker.messageMutesMusic"
 
 /** クラス探索とフィールドのアクセス許可はフック登録時に完了させる。 */
@@ -53,6 +58,27 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
         runCatching {
             methods(BROKER, name, result).singleOrNull { it.parameterTypes.contentEquals(signature) }
         }.getOrNull()
+
+    fun btHelperGetCodec(): Method? = runCatching {
+        methods(BT_HELPER, "getCodec", AndroidPair::class.java).singleOrNull {
+            it.parameterTypes.contentEquals(arrayOf(BluetoothDevice::class.java, Integer.TYPE))
+        }
+    }.getOrNull()
+
+    fun btHelperOffloadCodec(): BtHelperOffloadCodec? = runCatching { BtHelperOffloadCodec(loader) }.getOrNull()
+
+    fun a2dpRecovery(): A2dpRecovery? = runCatching {
+        val available = methods(INVENTORY, "makeA2dpDeviceAvailable", Void.TYPE).filter {
+            val types = it.parameterTypes
+            types.size >= 2 && types.first().simpleName == "BtDeviceInfo" && types.last() == Integer.TYPE
+        }.sortedWith(compareBy({ it.parameterCount }, { it.parameterTypes.joinToString { type -> type.name } }))
+        if (available.isEmpty()) return null
+        val scheduled = brokerMethod("hasScheduledA2dpConnection", java.lang.Boolean.TYPE,
+            BluetoothDevice::class.java, Integer.TYPE) ?: return null
+        available.forEach { it.isAccessible = true }
+        scheduled.isAccessible = true
+        A2dpRecovery(available, scheduled, loader.loadClass(BT_HELPER))
+    }.getOrNull()
 
     fun sendMessage(): Method? {
         val int = Integer.TYPE
@@ -178,9 +204,92 @@ private fun Class<*>.instanceField(name: String) = getDeclaredField(name).apply 
     isAccessible = true
 }
 
+private fun Class<*>.instanceField(name: String, expected: Class<*>) =
+    instanceField(name).also { check(it.type == expected) }
+
+/** 解決できないメンバーがあれば、既存のミュート制御と独立に再登録だけを無効にする。 */
+internal class A2dpRecovery(
+    val availableMethods: List<Method>,
+    private val hasScheduled: Method,
+    helper: Class<*>,
+) {
+    private val inventory = availableMethods.first().declaringClass
+    private val infoType = availableMethods.map { it.parameterTypes.first() }.distinct().single()
+    private val deviceField = infoType.instanceField("mDevice", BluetoothDevice::class.java)
+    private val profileField = infoType.instanceField("mProfile", Integer.TYPE)
+    private val stateField = infoType.instanceField("mState", Integer.TYPE)
+    private val outputField = infoType.instanceField("mAudioSystemDevice", Integer.TYPE)
+    private val connectedDevices = inventory.instanceField("mConnectedDevices").also {
+        check(Map::class.java.isAssignableFrom(it.type))
+    }
+    private val devicesLock = inventory.instanceField("mDevicesLock", Any::class.java)
+    private val brokerField = inventory.instanceField("mDeviceBroker", hasScheduled.declaringClass)
+    private val helperField = hasScheduled.declaringClass.instanceField("mBtHelper", helper)
+    private val offloadField = helper.instanceField("mIsBtOffloadEnabled", Integer.TYPE)
+    // 設定変更からの呼び出しでは、補える引数が通知元の文字列だけの形式までを使う。
+    private val configTarget = availableMethods.firstOrNull {
+        it.parameterCount == 2 || (it.parameterCount == 3 && it.parameterTypes[1] == String::class.java)
+    }
+
+    fun recover(owner: Any?, args: List<Any?>, failedMethod: Method?): Boolean {
+        val method = failedMethod ?: configTarget ?: return false
+        val info = args.firstOrNull() ?: return false
+        if (!inventory.isInstance(owner) || !infoType.isInstance(info)) return false
+        val profile = profileField.getInt(info)
+        val output = outputField.getInt(info)
+        val state = stateField.getInt(info)
+        if (!A2dpRecoveryPolicy.isConnectedOutput(profile, output, state)) return false
+        val device = deviceField.get(info) as? BluetoothDevice ?: return false
+        val address = device.address ?: return false
+        if (!BluetoothAdapter.checkBluetoothAddress(address)) return false
+        val key = "0x80:$address"
+        val codec = if (failedMethod == null) args.getOrNull(1) as? Int ?: 0 else args.last() as Int
+        val trigger = if (failedMethod == null) A2dpRecoveryPolicy.Trigger.CONFIG_CHANGE
+            else A2dpRecoveryPolicy.Trigger.AVAILABILITY
+        synchronized(devicesLock.get(owner) ?: return false) {
+            val devices = connectedDevices.get(owner) as? Map<*, *> ?: return false
+            val broker = brokerField.get(owner) ?: return false
+            val resolved = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state,
+                connected = devices[key] != null, hasScheduled = hasScheduled.invoke(broker, device, profile) as Boolean,
+                codec = codec, offloadEnabled = offloadField.getInt(helperField.get(broker))) ?: return false
+            when {
+                // 初回登録の再試行では、端末固有の中間引数をそのまま引き継ぐ。
+                failedMethod != null -> method.invoke(owner, *args.toTypedArray().apply { this[lastIndex] = resolved })
+                method.parameterCount == 2 -> method.invoke(owner, info, resolved)
+                else -> method.invoke(owner, info, "onBluetoothDeviceConfigChange", resolved)
+            }
+            return devices[key] != null
+        }
+    }
+}
+
 private fun Class<*>.instanceGetter(name: String, result: Class<*>) = getMethod(name).apply {
     check(!Modifier.isStatic(modifiers) && returnType == result)
     isAccessible = true
+}
+
+/** 純正の getCodec が更新した設定を読み、接続ごとにオフロードの可否を確認する。 */
+internal class BtHelperOffloadCodec(loader: ClassLoader) {
+    private val helper = loader.loadClass(BT_HELPER)
+    private val config = helper.instanceField("mA2dpCodecConfig", loader.loadClass("android.bluetooth.BluetoothCodecConfig"))
+    private val getCodecType = config.type.instanceGetter("getCodecType", Integer.TYPE)
+    private val getBoolean = loader.loadClass("android.os.SystemProperties")
+        .getMethod("getBoolean", String::class.java, java.lang.Boolean.TYPE).apply {
+            check(Modifier.isStatic(modifiers) && returnType == java.lang.Boolean.TYPE)
+            isAccessible = true
+        }
+
+    fun resolveOffloadFormat(owner: Any?): Int? {
+        if (!helper.isInstance(owner)) return null
+        val current = config.get(owner) ?: return null
+        val codecType = getCodecType.invoke(current) as Int
+        if (codecType != A2dpRecoveryPolicy.CODEC_TYPE_APTX_ADAPTIVE) return null
+        return A2dpRecoveryPolicy.resolveInitialA2dpOffloadFormat(
+            profile = A2dpRecoveryPolicy.A2DP_PROFILE, stockFormat = 0, codecType = codecType,
+            offloadSupported = getBoolean.invoke(null, "ro.bluetooth.a2dp_offload.supported", false) as Boolean,
+            offloadDisabled = getBoolean.invoke(null, "persist.bluetooth.a2dp_offload.disabled", false) as Boolean,
+        )
+    }
 }
 
 /** 純正のクライアントと同じトークンで、最後に差し替えた出力だけを記録する。 */
@@ -560,7 +669,7 @@ internal class BuiltinMicPreference(loader: ClassLoader) {
     }
 }
 
-/** 委譲先は純正の戻り値を保ち、最外側の成功時だけ待ち時間を調整する。 */
+/** 委譲先は純正の戻り値を保ち、最外側の正常終了時だけ再登録や待ち時間の調整を行う。 */
 internal class ConfigChangeGuard {
     private val active = ThreadLocal<Boolean>()
 
@@ -568,8 +677,9 @@ internal class ConfigChangeGuard {
         val outermost = active.get() != true
         if (outermost) active.set(true)
         try {
-            val original = runCatching(proceed).getOrDefault(0)
-            if (!outermost || original !is Int || original <= 0) return original
+            // 例外時に返す代替値の 0 では再登録しない。
+            val original = runCatching(proceed).getOrElse { return 0 }
+            if (!outermost || original !is Int || original < 0) return original
             return runCatching { onSuccess(original) }.getOrDefault(original)
         } finally {
             if (outermost) active.remove()
@@ -577,11 +687,30 @@ internal class ConfigChangeGuard {
     }
 }
 
+/** オーバーロード間の委譲と再登録による再入を、二つの回復経路でまとめて防ぐ。 */
+internal class A2dpRecoveryGuard {
+    private val active = ThreadLocal<Boolean>()
+
+    inline fun <T> intercept(proceed: () -> T, recover: () -> Unit): T {
+        if (active.get() == true) return proceed()
+        active.set(true)
+        try {
+            val result = proceed()
+            runCatching(recover).getOrDefault(Unit)
+            return result
+        } finally {
+            active.remove()
+        }
+    }
+}
+
 internal fun formatSystemAudioState(
     state: String, cfg: Long, unmute: Long, nomute: Long, voipSco: Long = 0L, voipA2dp: Long = 0L, voipMic: Long = 0L,
-    btMicOff: Boolean = false, micPresets: String = "-",
+    btMicOff: Boolean = false, micPresets: String = "-", a2dpRecover: Long = 0L, btCodecOffloadHits: Long = 0L,
 ): String = "$state;cfg=$cfg;unmute=$unmute;nomute=$nomute;voipSco=$voipSco;voipA2dp=$voipA2dp;voipMic=$voipMic" +
-    (if (btMicOff || micPresets != "-") ";btMicOff=$btMicOff;micPresets=$micPresets" else "")
+    (if (btMicOff || micPresets != "-") ";btMicOff=$btMicOff;micPresets=$micPresets" else "") +
+    (if (a2dpRecover > 0) ";a2dpRecover=$a2dpRecover" else "") +
+    (if (btCodecOffloadHits > 0) ";btCodecOffload=$btCodecOffloadHits" else "")
 
 internal class SystemAudioHooks(private val module: HookEntry, val loader: ClassLoader) {
     private val reloadGate = HotReloadGate { hookWarning("system.retire", it) }
@@ -593,12 +722,15 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val configShortenedHits = AtomicLong()
     private val unmuteShortenedHits = AtomicLong()
     private val muteSuppressedHits = AtomicLong()
+    private val a2dpRecoverHits = AtomicLong()
+    private val btCodecOffloadHits = AtomicLong()
     private val voipScoBlockedHits = AtomicLong()
     private val voipA2dpRoutedHits = AtomicLong()
     private val voipMicForcedHits = AtomicLong()
     private val redirectedSco = RedirectedScoTracker()
     val ids = CopyOnWriteArraySet<String>()
     private val configChangeGuard = ConfigChangeGuard()
+    private val a2dpRecoveryGuard = A2dpRecoveryGuard()
     private val pendingUnmuteDeadline = ThreadLocal<Long>()
     private val sync = SystemAudioSync(::reportState) { master, fast, keep, disableMic ->
         settings = SystemAudioSettings(master, fast, keep, disableMic)
@@ -623,7 +755,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         }
         return formatSystemAudioState(state, configShortenedHits.get(), unmuteShortenedHits.get(),
             muteSuppressedHits.get(), voipScoBlockedHits.get(), voipA2dpRoutedHits.get(), voipMicForcedHits.get(),
-            settings.micDisabled, micPreference?.presetSummary ?: "-")
+            settings.micDisabled, micPreference?.presetSummary ?: "-", a2dpRecoverHits.get(), btCodecOffloadHits.get())
     }
 
     fun reloadState() = Bundle().apply {
@@ -654,9 +786,31 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         val hasSendHook = sendMessage?.let { method ->
             register(SEND_ID, method) { chain -> interceptSend(chain, expectedMsg) }
         } == true
+        symbols.btHelperGetCodec()?.let { method ->
+            val btCodecHelper = symbols.btHelperOffloadCodec() ?: return@let
+            register(BT_CODEC_ID, method) { chain ->
+                // LE Audio 解除直後はオフロード通知が遅れるため、SBC への代替前に形式を補う。
+                val stock = chain.proceed()
+                if (retired || !settings.masterEnabled ||
+                    (chain.args.getOrNull(1) as? Int) != A2dpRecoveryPolicy.A2DP_PROFILE ||
+                    stock !is AndroidPair<*, *> || (stock.first as? Int) != 0) return@register stock
+                val resolved = runCatching { btCodecHelper.resolveOffloadFormat(chain.thisObject) }
+                    .onFailure { hookWarning(BT_CODEC_ID, it) }.getOrNull() ?: return@register stock
+                btCodecOffloadHits.incrementAndGet()
+                runCatching { sync.scheduleAsyncSync(forceReport = false) }.onFailure { hookWarning(BT_CODEC_ID, it) }
+                AndroidPair(resolved, true)
+            }
+        }
+        val recovery = symbols.a2dpRecovery()
+        recovery?.availableMethods?.forEachIndexed { index, method ->
+            val id = if (index == 0) AVAILABLE_ID else "$AVAILABLE_ID.overload$index"
+            register(id, method) { chain ->
+                a2dpRecoveryGuard.intercept({ chain.proceed() }) { recoverA2dp(recovery, chain, method) }
+            }
+        }
         symbols.configChanges().forEachIndexed { index, (method, profile) ->
             val id = if (index == 0) CONFIG_ID else "$CONFIG_ID.overload$index"
-            register(id, method) { chain -> interceptConfigChange(chain, profile, hasSendHook) }
+            register(id, method) { chain -> interceptConfigChange(chain, profile, hasSendHook, recovery) }
         }
         symbols.messageMutesMusic()?.let { method ->
             val expectedConfigChangeMsg = symbols.configChangeMessage()
@@ -862,11 +1016,27 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         return decision ?: runCatching { chain.proceed() as Boolean }.getOrDefault(true)
     }
 
-    private fun interceptConfigChange(chain: Chain, profileField: Field, hasSendHook: Boolean): Any? {
+    private fun recoverA2dp(recovery: A2dpRecovery, chain: Chain, failedMethod: Method?) {
+        if (retired || !settings.masterEnabled) return
+        if (recovery.recover(chain.thisObject, chain.args, failedMethod)) {
+            a2dpRecoverHits.incrementAndGet()
+            sync.scheduleAsyncSync(forceReport = false)
+        }
+    }
+
+    private fun interceptConfigChange(
+        chain: Chain, profileField: Field, hasSendHook: Boolean, recovery: A2dpRecovery?,
+    ): Any? {
         // 前の通知が消費されていなくても、次の失敗や別プロファイルに持ち越さない。
         runCatching { pendingUnmuteDeadline.remove() }.getOrDefault(Unit)
         return configChangeGuard.intercept({ chain.proceed() }) { original ->
             if (retired) return@intercept original
+            if (original == 0) {
+                if (recovery != null) a2dpRecoveryGuard.intercept({ original }) {
+                    recoverA2dp(recovery, chain, failedMethod = null)
+                }
+                return@intercept original
+            }
             val info = chain.args.firstOrNull() ?: return@intercept original
             val profile = profileField.getInt(info)
             val enabled = settings.fastSwitchEnabled

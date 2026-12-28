@@ -59,6 +59,135 @@ uint32_t condition(Address pc, Address dest, unsigned cond) {
   return 0x54000000 | ((((dest - pc) >> 2) & 0x7ffff) << 5) | cond;
 }
 
+void checkSbcSetCodecConfig() {
+  constexpr char success[] = "min/max bitpool: source caps min/max = 0x{:x}/0x{:x} sink info min/max = 0x{:x}/0x{:x}"
+                             "result min/max = 0x{:x}/0x{:x}";
+  constexpr char failure[] = "cannot match min/max bitpool: local caps min/max = 0x{:x}/0x{:x} peer info min/max = 0x{:x}/0x{:x}";
+  for (const auto *label : {success, failure}) {
+    Fixture f;
+    f.source();
+    const auto core = f.scan();
+    const auto start = f.next();
+    const uint32_t reg = label == success ? 19 : 24;
+    const uint32_t base = label == success ? 0x1a0 : 0x178;
+    const auto add = [=](unsigned off) { return 0x91000009 | (reg << 5) | (off << 10); };
+    const auto load = [=](unsigned off) { return 0x39400009 | (reg << 5) | (off << 10); };
+    f.emit(paciasp);
+    const auto first = f.used;
+    f.emit(0xaa0003e0 | reg);
+    f.emit(add(base + 0x14));
+    f.emit(load(base + 0x3c));
+    const auto lastArray = f.used;
+    f.emit(add(base + 0x28));
+    f.emit(add(base));
+    f.emit(load(base + 0x28));
+    f.emit(load(0x401));
+    const auto other = f.used;
+    while (f.next() < start + 0x114) f.emit(0xd503201f);
+    const auto late = f.used;
+    while (f.next() < start + 0x600) f.emit(0xd503201f);
+    f.reference(label);
+    const auto expect = [&](bool found) {
+      const auto t = f.scan();
+      assert(t.hasSbcSetCodecConfig() == found);
+      assert(t.sbcSetCodecConfig == (found ? start : 0));
+      assert(t.sbcOtaCodecConfigOff == (found ? base : 0));
+      assert(t.sbcIsSourceOff == (found ? base + 0x3c : 0));
+      assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+    };
+    expect(true);
+    f.code[first] |= 1u << 16;
+    expect(false);
+    f.code[first] ^= 1u << 16;
+    f.code[first + 1] = add(base + 0x10);
+    expect(false);
+    f.code[first + 1] = add(base + 0x14);
+    f.code[other] = load(base + 0x3d);
+    expect(false);
+    f.code[other] = load(base + 0x3c);
+    expect(true);
+    // S26 Ultra の 3 個目の配列参照は先頭 +0x114 の add x9, x19, #0x1c8。
+    f.code[lastArray] = 0xd503201f;
+    expect(false);
+    f.code[late] = add(base + 0x28);
+    expect(true);
+    // 走査範囲内で記録用配列の容量を超える同種の命令が続く場合も確認する。
+    f.code[lastArray] = add(base + 0x28);
+    std::fill_n(f.code + other, 65, add(base));
+    expect(true);
+    std::fill_n(f.code + other, 65, load(base + 0x3c));
+    expect(true);
+    f.emit(paciasp);
+    f.reference(label);
+    expect(false);
+  }
+}
+
+void checkSbcEncoderInit() {
+  Fixture f;
+  f.source();
+  const auto core = f.scan();
+  const auto init = f.next();
+  f.emit(paciasp);
+  f.emit(0x79400408); // x0 + 2 からチャンネルモードを読む。
+  const auto rate = f.used;
+  f.emit(0x79400009); // x0 から周波数を読む。
+  f.emit(0xd65f03c0);
+  const auto other = f.next();
+  f.emit(paciasp);
+  f.emit(0x79400009);
+  f.emit(0x79400408);
+  f.emit(0xd65f03c0);
+  const auto log = f.next();
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  f.emit(paciasp);
+  f.reference("MTU={}, peer_mtu={} min_bitpool={} max_bitpool={}");
+  const auto expect = [&](Address address) {
+    const auto t = f.scan();
+    assert(t.sbcEncoderInit == address && !t.hasSbcSetCodecConfig());
+    assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+  };
+  f.emit(0x91004260); // x19 + 16 を第 1 引数にする。
+  const auto firstCall = f.used;
+  f.emit(call(f.next(), init));
+  expect(init);
+  f.code[rate] |= 1u << 5;
+  expect(0);
+  f.code[rate] ^= 1u << 5;
+  // S26 Ultra では同じログ関数を連続で呼ぶ。プロローグだけでは初期化関数とみなさない。
+  f.emit(call(f.next(), log));
+  f.emit(call(f.next(), log));
+  expect(init);
+  f.emit(0x91127a60); // add x0, x19, #0x49e
+  const auto gap = f.used;
+  f.emit(0xd1004a74); // sub x20, x19, #0x12
+  f.emit(call(f.next(), init));
+  expect(init);
+  // 2 回目の呼び出しだけでも 2 命令前の ADD から特定できる。
+  f.code[firstCall] = 0xd503201f;
+  expect(init);
+  f.code[gap] = 0xaa1303e0; // x0 を上書きすると ADD は根拠にならない。
+  expect(0);
+  f.emit(call(f.next(), init));
+  expect(init);
+  f.code[rate] |= 1u << 5;
+  expect(0);
+  f.code[rate] ^= 1u << 5;
+  expect(init);
+  f.emit(call(f.next(), other));
+  expect(init);
+  f.emit(call(f.next(), other));
+  expect(0);
+  --f.used;
+  f.emit(paciasp);
+  f.emit(call(f.next(), other));
+  f.emit(call(f.next(), other));
+  expect(init);
+  f.reference("MTU={}, peer_mtu={} min_bitpool={} max_bitpool={}");
+  expect(0);
+}
+
 void checkBluetoothProperties() {
   constexpr char voice[] = "bluetooth.hfp.codec_aptx_voice.enabled";
   constexpr char extension[] = "bluetooth.core.le_audio.codec_extension_aidl.enabled";
@@ -1517,6 +1646,8 @@ void checkAdaptive() {
 }
 
 int main() {
+  checkSbcSetCodecConfig();
+  checkSbcEncoderInit();
   checkBluetoothProperties();
   checkRepeatedVoiceCallsWithDefaultArgument();
   checkLeAudioContextOverride();

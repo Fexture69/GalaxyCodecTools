@@ -23,6 +23,7 @@ object NativeBindings {
     @JvmStatic external fun resetAptxAdaptiveNegotiation(reason: String)
 
     @JvmStatic external fun configureSink(enableSinkOpus: Boolean, enableSinkAac: Boolean)
+    @JvmStatic external fun configureSbcXq(mode: Int)
     @JvmStatic external fun configureLeAudio(enabled: Boolean)
     @JvmStatic external fun configureCallAudio(keepHighQualityInVoip: Boolean)
     @JvmStatic external fun configureBluetoothExtensions(enableHfpAptxVoice: Boolean, enableLeAudioCodecExt: Boolean)

@@ -13,6 +13,7 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 
 - **Unlock restricted Bluetooth codecs**: Enables **aptX HD**, **LHDC v5**, and **Opus (A2DP)** alongside stock **SBC / AAC / aptX / LDAC / SSC**.
 - **aptX Adaptive & aptX Lossless (experimental)**: Install the bundled Companion module to enable Snapdragon ADSP **aptX Adaptive (44.1 / 48 / 96 kHz)** and **aptX Lossless (QHS, 44.1 kHz)**.
+- **SBC XQ (off by default)** targets up to 617 kbps at 44.1 kHz or 648 kbps at 48 kHz on Dual Channel receivers. Select **Automatic** under **Playback tuning**, then reconnect the device or select SBC again. SBC XQ uses software encoding for SBC only. Other codecs keep their hardware offload settings. Unsupported receivers and rejected configurations fall back to standard SBC.
 - **ADSP hardware offload**: Expands ADSP hardware offload for **aptX HD**, **AAC**, and **LDAC** for lower power draw and stable playback.
 - **Codec priority & low-latency mode**: Choose from stock order, high-quality priority, low-latency priority, or custom order, plus optional Low-Latency (LL / ULL) mode.
 - **Fast sample rate switching (kHz)** uses `system_server` hooks to prevent unnecessary muting and fade-ins during A2DP configuration changes. On supported devices, the Companion Audio Policy Manager (APM) patch further reduces the delay before audio resumes.
@@ -123,7 +124,7 @@ Set `GALAXY_CODEC_SIGNING_PROPERTIES` to an external signing properties file for
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Native C++ unit tests (`AptxAdaptiveCodecTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) live in `app/src/test/cpp`.
+Native C++ unit tests (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) live in `app/src/test/cpp`.
 
 </details>
 

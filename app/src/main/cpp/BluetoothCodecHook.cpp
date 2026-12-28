@@ -7,6 +7,7 @@
 #include "AacSinkDecoder.h"
 #include "LeAudioVoipContext.h"
 #include "SinkCodecPolicy.h"
+#include "SbcXqCodec.h"
 #include <algorithm>
 #ifdef __ANDROID__
 #include <android/api-level.h>
@@ -190,6 +191,179 @@ template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args.
   return original ? original(args...) : decltype(original(args...)){};
 }
 
+using SbcSetCodecConfig = uint8_t (*)(void *, Info, bool, uint8_t *);
+std::atomic<SbcSetCodecConfig> originalSbcSetCodecConfig{};
+std::atomic<void (*)(void *)> originalSbcEncoderInit{};
+std::atomic<SbcXqMode> sbcXqMode{SbcXqMode::Off};
+std::atomic<bool> sbcXqAutoFallback{}, sbcXqPeerDual{};
+std::atomic<int> sbcXqPeerMaxBp{}, sbcXqTargetBp{}, sbcXqNegotiatedBp{}, sbcXqKbps{};
+std::atomic<int> sbcXqHalBp{}, sbcXqHalMtu{}, sbcXqSwBp{};
+std::atomic<uint64_t> sbcXqHits{}, sbcXqHalHits{}, sbcXqSwHits{}, sbcXqRejHits{};
+std::atomic<const char *> sbcXqReason{"off"};
+// 設定更新、再交渉、拒否通知の順序を保つ。純正関数はロックの外で呼ぶ。
+std::mutex sbcXqMutex;
+bool sbcXqPending{};
+int sbcXqHalRate{};
+std::array<uint8_t, 7> sbcXqLastConfig{};
+
+// フックの登録が一部だけ成功した場合は、純正の交渉結果を維持する。
+SbcXqMode effectiveSbcXqMode() {
+  const auto mode = sbcXqMode.load();
+  if (mode == SbcXqMode::Off || !originalSbcSetCodecConfig || !originalSbcEncoderInit) return SbcXqMode::Off;
+  return mode;
+}
+
+void clearSbcXqNegotiation(const char *reason) {
+  sbcXqNegotiatedBp = sbcXqTargetBp = sbcXqKbps = 0;
+  sbcXqHalBp = sbcXqHalMtu = sbcXqSwBp = sbcXqHalRate = 0;
+  sbcXqLastConfig = {};
+  sbcXqPending = false;
+  sbcXqReason = reason;
+}
+
+// sbcXqMutex の保持中に、選択中のモードと累計を残して接続ごとの情報を破棄する。
+void resetSbcXqNegotiation() {
+  clearSbcXqNegotiation(sbcXqMode == SbcXqMode::Off ? "off" : "waiting");
+  sbcXqPeerDual = false;
+  sbcXqPeerMaxBp = 0;
+  sbcXqAutoFallback = false;
+}
+
+void resetSbcXq(SbcXqMode mode) {
+  std::lock_guard lock(sbcXqMutex);
+  if (sbcXqMode == mode && !sbcXqAutoFallback && mode != SbcXqMode::Off) return;
+  sbcXqMode = mode;
+  resetSbcXqNegotiation();
+}
+
+uint8_t sbcSetCodecConfigHook(void *self, Info peerCodecInfo, bool isCapability, uint8_t *resultCodecConfig) {
+  const auto orig = loadOriginal(originalSbcSetCodecConfig);
+  if (!orig) return 0xff;
+  const auto status = orig(self, peerCodecInfo, isCapability, resultCodecConfig);
+  if (!enabled() || !self || !targets.hasSbcSetCodecConfig() || sbcXqMode == SbcXqMode::Off) return status;
+  auto *object = static_cast<uint8_t *>(self);
+  if (!object[targets.sbcIsSourceOff]) return status;
+  std::lock_guard lock(sbcXqMutex);
+  const auto mode = effectiveSbcXqMode();
+  if (mode == SbcXqMode::Off) return status;
+  if (status != 0) {
+    clearSbcXqNegotiation("config_failed");
+    return status;
+  }
+  const auto config = computeSbcXqConfig(mode, peerCodecInfo, resultCodecConfig, sbcXqAutoFallback);
+  const bool validPeer = peerCodecInfo && peerCodecInfo[0] >= 6 && !peerCodecInfo[2];
+  const bool dual = validPeer && (peerCodecInfo[3] & 4);
+  const int peerMax = validPeer ? peerCodecInfo[6] : 0;
+  const bool changed = sbcXqLastConfig != config.outResult || sbcXqPeerDual != dual ||
+      sbcXqPeerMaxBp != peerMax || std::string_view(sbcXqReason.load()) != config.reason;
+  sbcXqPeerDual = dual;
+  sbcXqPeerMaxBp = peerMax;
+  if (!config.applied) {
+    clearSbcXqNegotiation(config.reason);
+  } else {
+    resultCodecConfig[3] = config.outResult[3];
+    resultCodecConfig[6] = config.targetBp;
+    auto *ota = object + targets.sbcOtaCodecConfigOff;
+    if (ota[0] == 6 && ota[2] == 0) {
+      ota[3] = resultCodecConfig[3];
+      ota[6] = resultCodecConfig[6];
+    }
+    if (changed) {
+      clearSbcXqNegotiation(config.reason);
+      sbcXqLastConfig = config.outResult;
+      sbcXqKbps = sbcDualChannelBitrateKbps(config.sampleRateHz, 8, 16, config.targetBp);
+    }
+    sbcXqNegotiatedBp = sbcXqTargetBp = config.targetBp;
+    ++sbcXqHits;
+  }
+  if (changed)
+    recordEvent("SBC_XQ_CFG", "reason=%s dual=%d peer=%d bp=%d hz=%u", config.reason, dual, peerMax,
+                int(config.targetBp), config.sampleRateHz);
+  return status;
+}
+
+// HAL への委譲中だけ呼び出し元の構成を差し替え、失敗時にも元の値を戻す。
+struct SbcXqHalRestore {
+  uint8_t *hal{};
+  int32_t rate{}, minBp{}, maxBp{};
+
+  ~SbcXqHalRestore() {
+    if (!hal) return;
+    std::memcpy(hal + 4, &rate, sizeof(rate));
+    std::memcpy(hal + 0x24, &minBp, sizeof(minBp));
+    std::memcpy(hal + 0x28, &maxBp, sizeof(maxBp));
+  }
+};
+
+void adjustSbcXqHal(uint8_t *hal, SbcXqHalRestore *restore = nullptr) {
+  const auto read = [hal](size_t offset) {
+    int32_t value;
+    std::memcpy(&value, hal + offset, sizeof(value));
+    return value;
+  };
+  // channelMode、blockLength、numSubbands、allocMethod は各 1 バイト。
+  if (read(0) != 1 || hal[0x1c] != 3 || hal[0x1d] != 16 || hal[0x1e] != 8) return;
+  const auto mtu = read(8), hz = read(0x18), minBp = read(0x24), maxBp = read(0x28);
+  if ((hz != 44100 && hz != 48000) || mtu < 0 || minBp < 0 || minBp > maxBp || maxBp > 255) return;
+  std::lock_guard lock(sbcXqMutex);
+  const auto mode = effectiveSbcXqMode();
+  if (mode == SbcXqMode::Off || sbcXqAutoFallback) return;
+  const auto adjusted = computeSbcXqHalAdjustment(mode, hz, minBp, maxBp, mtu);
+  // HAL の encodedAudioBitrate は bps。純正の計算が済んだ最終更新時だけ差し替える。
+  const auto rateBps = adjusted.bitrateBps();
+  const auto oldRate = restore ? read(4) : 0;
+  if (restore && (adjusted.changed || oldRate != rateBps)) {
+    restore->hal = hal;
+    restore->rate = oldRate;
+    restore->minBp = minBp;
+    restore->maxBp = maxBp;
+    std::memcpy(hal + 4, &rateBps, sizeof(rateBps));
+  }
+  if (adjusted.changed) {
+    std::memcpy(hal + 0x24, &adjusted.minBp, sizeof(adjusted.minBp));
+    std::memcpy(hal + 0x28, &adjusted.maxBp, sizeof(adjusted.maxBp));
+  }
+  ++sbcXqHalHits;
+  const auto bp = adjusted.maxBp;
+  const bool changed = sbcXqHalBp != bp || sbcXqHalMtu != mtu || sbcXqHalRate != hz;
+  sbcXqHalBp = bp;
+  sbcXqHalMtu = mtu;
+  sbcXqHalRate = hz;
+  // ソフトウェア側の実測ビットプールから求めた値を優先する。
+  if (!sbcXqSwBp) sbcXqKbps = adjusted.bitrateKbps;
+  if (changed) recordEvent("SBC_XQ_HAL", "hz=%d mtu=%d bp=%d->%d kbps=%d", hz, mtu, maxBp, bp, adjusted.bitrateKbps);
+}
+
+void sbcEncoderInitHook(void *params) {
+  const auto orig = loadOriginal(originalSbcEncoderInit);
+  if (!orig) return;
+  if (!enabled() || !params || effectiveSbcXqMode() == SbcXqMode::Off || sbcXqAutoFallback) return orig(params);
+  // ソフトウェアエンコーダーには再計算前に kbps とビットプールを渡す。
+  auto *bytes = static_cast<uint8_t *>(params);
+  const auto read = [bytes](size_t offset) {
+    int16_t value;
+    std::memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+  };
+  const auto freq = read(0);
+  const int16_t bp = sbcXqNegotiatedBp.load();
+  if (read(2) != 1 || read(4) != 8 || read(8) != 16 || (freq != 2 && freq != 3) || bp < 38)
+    return orig(params);
+  const int hz = freq == 2 ? 44100 : 48000;
+  const uint16_t kbps = sbcDualChannelEncoderTargetKbps(hz, 8, 16, bp);
+  std::memcpy(bytes + 0x0e, &kbps, sizeof(kbps));
+  std::memcpy(bytes + 0x0c, &bp, sizeof(bp));
+  orig(params);
+  const int actual = read(0x0c);
+  std::lock_guard lock(sbcXqMutex);
+  ++sbcXqSwHits;
+  if (sbcXqNegotiatedBp == bp) {
+    sbcXqSwBp = actual;
+    sbcXqKbps = sbcDualChannelBitrateKbps(hz, 8, 16, actual);
+  }
+  recordEvent("SBC_XQ_SW", "hz=%d bp=%d actual=%d kbps=%d", hz, int(bp), actual, int(kbps));
+}
+
 uint16_t sysPropOptionalBoolHook(const char *key) {
   if (enabled() && hfpAptxVoiceEnabled.load() && key && std::strcmp(key, aptxVoiceKey) == 0) {
     ++aptxVoicePropHits;
@@ -290,7 +464,7 @@ constexpr uint64_t vendorCodec(uint32_t vendor, uint16_t codec) {
 struct MediaCodecId {
   uint64_t id{unknownCodec};
   uint8_t losc{};
-  bool isCap{};
+  bool isCap{}, sbcDual{};
 
   bool adaptive() const { return id == vendorCodec(0xd7, 0xad); }
   auto name() const {
@@ -328,6 +502,7 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
     if (p[0] == 7) {
       if (found.losc || size < 2 || (p[2] >> 4)) return {};
       found = {p[3], p[1], compact && isCapabilityTlv(p, size + 2)};
+      if (p[3] == 0 && size >= 6) found.sbcDual = (p[4] & 15) == 4 && p[7] >= 38;
       if (p[3] == 0xff) {
         if (size < 8) return {};
         for (unsigned i = 0; i < 6; ++i) found.id |= uint64_t(p[4 + i]) << (8 * (i + 1));
@@ -386,7 +561,14 @@ void avdtMsgBldCfgHook(uint8_t **p, const void *cfg) {
   if (!enabled()) return;
   const auto codec = start && *p && *p >= start ? identifyCodec(start, *p - start, true) : MediaCodecId{};
   if (!codec.losc) return;
-  if (!codec.isCap) lastTxCodec = codec.id;
+  if (!codec.isCap) {
+    lastTxCodec = codec.id;
+    if (effectiveSbcXqMode() != SbcXqMode::Off) {
+      std::lock_guard lock(sbcXqMutex);
+      // 候補の再選択ではなく、設定を実際に送信したときだけ応答待ちにする。
+      sbcXqPending = codec.sbcDual && sbcXqNegotiatedBp >= 38;
+    }
+  }
   // 他形式の TLV は参照だけにとどめ、展開失敗にも数えない。
   if (codec.adaptive() && adaptiveEnabled()) {
     expandAptxAdaptiveAvdtTlv(start, p, 512, adaptiveR22Enabled());
@@ -403,6 +585,17 @@ void avdtSetconfigRejHook(void *scb, Info data) {
   if (enabled()) {
     const auto codec = currentCodec();
     ++avdtRejHits;
+    if (lastTxCodec == 0 && codec.id == 0 && effectiveSbcXqMode() != SbcXqMode::Off) {
+      std::lock_guard lock(sbcXqMutex);
+      const bool wasPending = sbcXqPending;
+      sbcXqPending = false;
+      if (wasPending && sbcXqNegotiatedBp >= 38 && data && shouldSbcXqFallbackOnAvdtRej(data[0])) {
+        sbcXqAutoFallback = true;
+        ++sbcXqRejHits;
+        recordEvent("SBC_XQ_REJ", "bp=%d err=%d", sbcXqNegotiatedBp.load(), int(data[0]));
+        clearSbcXqNegotiation("auto_fallback");
+      }
+    }
     // 応答構造体の先頭 5 バイトだけを読み、別の通知と混ざらないよう一括で公開する。
     uint64_t fields = 0;
     if (data) {
@@ -428,6 +621,10 @@ void avdtSetconfigRspHook(void *scb, Info data) {
   if (enabled()) {
     const auto codec = currentCodec();
     const auto hits = ++avdtRspHits;
+    if (lastTxCodec == 0 && codec.id == 0 && effectiveSbcXqMode() != SbcXqMode::Off) {
+      std::lock_guard lock(sbcXqMutex);
+      sbcXqPending = false;
+    }
     if (adaptiveEnabled() && codec.adaptive()) {
       ++adRspHits;
       noteAptxAdaptiveAvdtResult(false, 0, 0);
@@ -483,11 +680,19 @@ uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
 }
 
 bool halClientUpdateAudioConfigHook(void *self, const void *config) {
-  const bool observe = adaptiveEnabled();
+  const bool sbcEnabled = enabled() && effectiveSbcXqMode() != SbcXqMode::Off;
+  const bool observe = adaptiveEnabled() || sbcEnabled;
   HalConfig sent;
-  if (observe && config && adaptive.halAudioTagOff >= 0x68)
-    sent.readAudio(static_cast<Info>(config), adaptive.halAudioTagOff);
-  const bool ok = delegate(originalUpdateConfig, self, config);
+  bool ok;
+  {
+    SbcXqHalRestore restore;
+    if (observe && config && adaptive.halAudioTagOff >= 0x68) {
+      sent.readAudio(static_cast<Info>(config), adaptive.halAudioTagOff);
+      if (sbcEnabled && !sbcXqAutoFallback && sent.audioTag == 1 && sent.codecType == 1 && sent.specificTag == 0)
+        adjustSbcXqHal(const_cast<uint8_t *>(static_cast<Info>(config)) + 8, &restore);
+    }
+    ok = delegate(originalUpdateConfig, self, config);
+  }
   if (observe && halUpdateConfig.record(ok, !ok, sent))
     recordEvent("HAL_UPD_CFG", "ok=%d atag=%d ctype=%d stag=%d", ok,
                 sent.audioTag, sent.codecType, sent.specificTag);
@@ -495,7 +700,7 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
 }
 
 int halClientStartSessionHook(void *self) {
-  const bool observe = adaptiveEnabled() || (enabled() && offloadLdac.load());
+  const bool observe = adaptiveEnabled() || (enabled() && (offloadLdac || effectiveSbcXqMode() != SbcXqMode::Off));
   HalConfig sent;
   Info transport = nullptr;
   if (observe && self && adaptive.halTransportOff && adaptive.halTransportAudioTagOff >= 0x70) {
@@ -505,7 +710,8 @@ int halClientStartSessionHook(void *self) {
       sent.readAudio(transport + 8, adaptive.halTransportAudioTagOff - 8);
       if (sent.audioTag == 1) {
         sent.sampleRateHz = 0;
-        if (sent.specificTag == 4 || (sent.codecType == 5 && sent.specificTag == 2 && adaptive.hasLdacLayout()))
+        if (sent.specificTag == 4 || (sent.codecType == 1 && sent.specificTag == 0) ||
+            (sent.codecType == 5 && sent.specificTag == 2 && adaptive.hasLdacLayout()))
           std::memcpy(&sent.sampleRateHz, transport + 0x28, sizeof(sent.sampleRateHz));
       }
     }
@@ -905,7 +1111,11 @@ bool a2dpCodecToHalConfigHook(Info config, uint8_t *hal) {
       return true;
     }
   }
-  return delegate(originalHalConfig, config, hal);
+  const bool ok = delegate(originalHalConfig, config, hal);
+  // 最終更新を捕捉できる場合は、ここでの仮 MTU で交渉済みの上限を下げない。
+  if (ok && hal && enabled() && effectiveSbcXqMode() != SbcXqMode::Off &&
+      !(originalUpdateConfig.load() && adaptive.halAudioTagOff >= 0x68)) adjustSbcXqHal(hal);
+  return ok;
 }
 
 bool hasAacSinkCtor() {
@@ -1199,7 +1409,7 @@ bool installVendorHooks(Transaction &tx, const AptxAdaptiveTargets &t, bool with
       tx.ensure("getTrackSampleRate", t.getTrackSampleRate, trackRate, originalRate) &&
       tx.ensure("getTrackBitsPerSample", t.getTrackBitsPerSample, trackDepth, originalDepth) &&
       tx.ensure("getTrackChannelCount", t.getTrackChannelCount, trackChannels, originalChannels) &&
-      (!withAdaptive || (tx.add("a2dpCodecToHalConfig", t.a2dpCodecToHalConfig, a2dpCodecToHalConfigHook, originalHalConfig) &&
+      (!withAdaptive || (tx.ensure("a2dpCodecToHalConfig", t.a2dpCodecToHalConfig, a2dpCodecToHalConfigHook, originalHalConfig) &&
           tx.add("btaAvVendorOffloadStart", t.btaAvVendorOffloadStart, btaAvVendorOffloadStartHook, originalOffload))) &&
       tx.ensure("vendorInitCodecConfig", t.vendorInitCodecConfig, vendorInitCodecConfigHook, originalVendorInitCodecConfig) &&
       tx.ensure("a2dpCodecEquals", t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals);
@@ -1313,7 +1523,8 @@ void attemptPlaybackHooks() noexcept {
   const bool wantLl = targets.create && unlockAptxLl && !aptxLlExamined;
   const bool wantLdac = offloadLdac && !ldacExamined;
   const bool wantStandard = !standardExamined && adaptiveDiagSnapshot().llRequested;
-  if (!wantAdaptive && !wantLl && !wantLdac && !wantStandard) return;
+  const bool wantSbc = sbcXqMode != SbcXqMode::Off;
+  if (!wantAdaptive && !wantLl && !wantLdac && !wantStandard && !wantSbc) return;
   if (!playbackScanned) {
     adaptive = resolveAptxAdaptive(image, targets, true);
     playbackScanned = true;
@@ -1321,6 +1532,21 @@ void attemptPlaybackHooks() noexcept {
   if (wantAdaptive) {
     adaptiveExamined = true;
     installAdaptiveHooks(adaptive);
+  }
+  if (wantSbc) {
+    // Adaptive が未使用でも、実効 MTU が確定した後の更新を優先する。
+    if (adaptive.halAudioTagOff >= 0x68)
+      installDiagnostic("halClientUpdateAudioConfig", adaptive.halClientUpdateAudioConfig,
+                        halClientUpdateAudioConfigHook, originalUpdateConfig, {});
+    installDiagnostic("halClientStartSession", adaptive.halClientStartSession,
+                      halClientStartSessionHook, originalStartSession, {});
+    if (adaptive.hasHalConfig())
+      installDiagnostic("a2dpCodecToHalConfig", adaptive.a2dpCodecToHalConfig,
+                        a2dpCodecToHalConfigHook, originalHalConfig, {});
+    installDiagnostic("sbcEncoderInit", targets.sbcEncoderInit, sbcEncoderInitHook, originalSbcEncoderInit, {});
+    if (targets.hasSbcSetCodecConfig())
+      installDiagnostic("sbcSetCodecConfig", targets.sbcSetCodecConfig,
+                        sbcSetCodecConfigHook, originalSbcSetCodecConfig, {});
   }
   if (wantLl) {
     aptxLlExamined = true;
@@ -1502,6 +1728,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   if (!master) {
     masterEnabled = false;
     lastTxCodec = unknownCodec;
+    resetSbcXq(SbcXqMode::Off);
     resetAptxAdaptiveNegotiation("disabled");
   }
   unlockAptxHd = hd;
@@ -1512,6 +1739,17 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadLdac = ldac;
   masterEnabled = master;
   if (master && (!examined || (ldac && !ldacExamined)))
+    requestInstall();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq(
+    JNIEnv *, jclass, jint mode) {
+  const auto next = mode >= int(SbcXqMode::Auto) && mode <= int(SbcXqMode::Xq452)
+      ? static_cast<SbcXqMode>(mode) : SbcXqMode::Off;
+  resetSbcXq(next);
+  if (next != SbcXqMode::Off && (!originalSbcSetCodecConfig || !originalSbcEncoderInit ||
+      !originalHalConfig || !originalUpdateConfig || !originalStartSession))
     requestInstall();
 }
 
@@ -1576,6 +1814,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdapti
   const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
   resetAptxAdaptiveNegotiation(text && *text ? text : "reset");
   if (text) env->ReleaseStringUTFChars(reason, text);
+  std::lock_guard lock(sbcXqMutex);
+  resetSbcXqNegotiation();
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1644,6 +1884,11 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "ll_create_fail=%" PRIu64 ";ll_fail_step=%s;ll_fail_rc=%d;loop_patch=%d;rva_loop_patch=0x%llx;"
       "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
       "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
+      "sbc_xq_ready=%d;sbc_xq_sw_ready=%d;sbc_xq_hal_ready=%d;sbc_xq_mode=%d;"
+      "sbc_xq_hits=%" PRIu64 ";sbc_xq_hal_hits=%" PRIu64 ";sbc_xq_sw_hits=%" PRIu64 ";sbc_xq_rej_hits=%" PRIu64 ";"
+      "sbc_xq_fb=%d;sbc_xq_peer_dual=%d;sbc_xq_peer_max_bp=%d;sbc_xq_target_bp=%d;"
+      "sbc_xq_hal_bp=%d;sbc_xq_hal_mtu=%d;sbc_xq_sw_bp=%d;sbc_xq_kbps=%d;sbc_xq_reason=%s;"
+      "rva_sbc_setcfg=0x%llx;rva_sbc_enc_init=0x%llx;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
       "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
@@ -1721,6 +1966,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(ll.setPeerOk), static_cast<unsigned long long>(ll.setPeerFail),
       static_cast<unsigned long long>(ll.setConfigOk), static_cast<unsigned long long>(ll.setConfigFail),
       ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
+      active && originalSbcSetCodecConfig.load(), active && originalSbcEncoderInit.load(),
+      active && (originalUpdateConfig.load() || originalHalConfig.load()), int(effectiveSbcXqMode()),
+      sbcXqHits.load(), sbcXqHalHits.load(), sbcXqSwHits.load(), sbcXqRejHits.load(),
+      sbcXqAutoFallback.load(), sbcXqPeerDual.load(), sbcXqPeerMaxBp.load(), sbcXqTargetBp.load(),
+      sbcXqHalBp.load(), sbcXqHalMtu.load(), sbcXqSwBp.load(), sbcXqKbps.load(), sbcXqReason.load(),
+      rva(scan.sbcSetCodecConfig), rva(scan.sbcEncoderInit),
       // 登録失敗を未到達と誤診しないよう、実際に観測できる入口だけを公開する。
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),

@@ -2,7 +2,6 @@
     <string name="material_you_summary">壁紙の色に合わせたテーマカラーを適用します（オフ時は標準のブルーテーマ）</string>
     <string name="material_you_unavailable">この端末では利用できないため、標準のブルーテーマを使用します</string>
     <string name="catalog_summary">出典 %2$d 件・ライブラリ %1$d 件</string>
-    <string name="catalog_app">このアプリ</string>
     <string name="catalog_libraries">オープンソースライブラリ</string>
     <string name="catalog_credits">謝辞・出典</string>
     <string name="credit_badge">出典</string>

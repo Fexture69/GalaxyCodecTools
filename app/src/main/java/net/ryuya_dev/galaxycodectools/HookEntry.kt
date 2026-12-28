@@ -118,6 +118,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configureLowLatency = runCatching {
         bindings.getMethod("configureLowLatency", Boolean::class.javaPrimitiveType)
     }.getOrNull()
+    private val configureSbcXq = runCatching {
+        bindings.getMethod("configureSbcXq", Int::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureLeAudio = runCatching {
         bindings.getMethod("configureLeAudio", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -160,6 +163,8 @@ internal class NativeBridge(val loader: ClassLoader) {
                 s.offloadAptxHd, CodecPolicy.priority(s, 6))
         }
         // ホット更新前のライブラリに追加の JNI 入口がなくても従来の設定を適用する。
+        runCatching { configureSbcXq?.invoke(null, if (s.sbcXqActive) s.sbcXqMode.nativeCode else 0) }
+            .onFailure { hookWarning("configureSbcXq", it) }
         runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
             .onFailure { hookWarning("configureAptxAdaptive", it) }
         runCatching { configureAptxLl?.invoke(null, s.masterEnabled && s.unlockAptxLl) }

@@ -1,0 +1,93 @@
+package net.ryuya_dev.galaxycodectools
+
+import net.ryuya_dev.galaxycodectools.A2dpRecoveryPolicy.Trigger
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class A2dpRecoveryPolicyTest {
+    private val sbc = 0x1f000000
+    private val offload = 0x200000
+
+    @Test fun initialFormatOnlyReplacesUnknownAdaptiveOnAnOffloadEnabledA2dpOutput() {
+        fun initial(profile: Int = 2, format: Int = 0, codec: Int? = 5,
+                    supported: Boolean = true, disabled: Boolean = false) =
+            A2dpRecoveryPolicy.resolveInitialA2dpOffloadFormat(profile, format, codec, supported, disabled)
+
+        assertEquals(offload, initial())
+        for (profile in listOf(-1, 0, 1, 11, 21, 22, 26)) assertNull(initial(profile = profile))
+        for (format in listOf(-1, sbc, offload, 0x4000000)) assertNull(initial(format = format))
+        for (codec in listOf(null, -1, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 2048)) assertNull(initial(codec = codec))
+        assertNull(initial(supported = false))
+        assertNull(initial(disabled = true))
+        assertNull(initial(supported = false, disabled = true))
+    }
+
+    private fun resolve(
+        trigger: Trigger, profile: Int = 2, output: Int = 0x80, state: Int = 2, connected: Boolean = false,
+        scheduled: Boolean = false, codec: Int = sbc, offloadEnabled: Int = 1,
+    ) = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state, connected, scheduled, codec, offloadEnabled)
+
+    @Test fun configChangePrefersReportedCodecAndOnlySubstitutesConfirmedOffload() {
+        for (enabled in listOf(-1, 0, 1, 2)) {
+            for (codec in listOf(sbc, offload, 0x4000000)) {
+                assertEquals(codec, resolve(Trigger.CONFIG_CHANGE, codec = codec, offloadEnabled = enabled))
+            }
+            assertEquals(if (enabled == 1) offload else null,
+                resolve(Trigger.CONFIG_CHANGE, codec = 0, offloadEnabled = enabled))
+        }
+    }
+
+    @Test fun failedAvailabilityRetriesOnlyWithNewlyEnabledOffload() {
+        for (codec in listOf(sbc, 0, 0x4000000)) {
+            assertEquals(offload, resolve(Trigger.AVAILABILITY, codec = codec))
+            for (enabled in listOf(-1, 0, 2)) {
+                assertNull(resolve(Trigger.AVAILABILITY, codec = codec, offloadEnabled = enabled))
+            }
+        }
+        assertNull(resolve(Trigger.AVAILABILITY, codec = offload))
+    }
+
+    @Test fun bothPathsRequireAnUnregisteredConnectedA2dpOutputWithoutPendingSwitch() {
+        for (trigger in Trigger.entries) {
+            for (state in listOf(-1, 0, 1, 3, 4)) {
+                for (codec in listOf(0, sbc, offload)) assertNull(resolve(trigger, state = state, codec = codec))
+            }
+            for (profile in listOf(0, 1, 11, 21, 22, 26)) assertNull(resolve(trigger, profile = profile))
+            for (output in listOf(0, 8, 0x100, 0x200, 0x20000000)) assertNull(resolve(trigger, output = output))
+            assertNull(resolve(trigger, connected = true))
+            assertNull(resolve(trigger, scheduled = true))
+        }
+    }
+
+    @Test fun nestedCallsDelegateOnceAndNeverStartAnotherRecovery() {
+        val guard = A2dpRecoveryGuard()
+        var originalCalls = 0
+        var retries = 0
+        fun nested() = guard.intercept({ ++originalCalls }) { retries++ }
+        val result = guard.intercept({ nested() }) {
+            retries++
+            nested()
+            error("再登録失敗")
+        }
+        assertEquals(1, result)
+        assertEquals(2, originalCalls)
+        assertEquals(1, retries)
+        assertEquals(3, nested())
+        assertEquals(2, retries)
+    }
+
+    @Test fun initialOffloadCounterIsOmittedUntilUsedAndFitsAlongsideRecoveryAndMicrophoneDiagnostics() {
+        val baseline = formatSystemAudioState("installed", 1, 2, 3, a2dpRecover = 4)
+        assertTrue(baseline.endsWith(";a2dpRecover=4"))
+        assertEquals("$baseline;btCodecOffload=5",
+            formatSystemAudioState("installed", 1, 2, 3, a2dpRecover = 4, btCodecOffloadHits = 5))
+        val max = Long.MAX_VALUE
+        val state = formatSystemAudioState("installed", max, max, max, max, max, max,
+            btMicOff = true, micPresets = "0,1,5,6,7,9,10", a2dpRecover = max, btCodecOffloadHits = max)
+        assertTrue(state.endsWith(";a2dpRecover=$max;btCodecOffload=$max"))
+        assertTrue(state.length <= SYSTEM_AUDIO_STATE_LIMIT)
+        assertEquals(state, Snapshot(pid = 1, systemState = state).forStorage(Snapshot(pid = 1)).systemState)
+    }
+}

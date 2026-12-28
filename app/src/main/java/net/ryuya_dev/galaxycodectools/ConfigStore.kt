@@ -26,7 +26,7 @@ internal const val RESET_EPOCH = "guard_reset_epoch"
 private const val NATIVE_STATUS_LIMIT = 8192
 private const val LE_AUDIO_STATE_LIMIT = 512
 private const val HFP_STATE_LIMIT = 256
-internal const val SYSTEM_AUDIO_STATE_LIMIT = 256
+internal const val SYSTEM_AUDIO_STATE_LIMIT = 320
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
@@ -121,12 +121,12 @@ internal data class Snapshot(
 internal fun Bundle.sinkMode(): Boolean? = if (containsKey("sinkMode")) getBoolean("sinkMode") else null
 
 internal fun settingsFrom(data: Bundle) = readCodecSettings(
-    data::getBoolean, data.getString("preset"), data::getInt, data.getString("leAudioMode"),
+    data::getBoolean, data.getString("preset"), data::getInt, data.getString("leAudioMode"), data.getString("sbcXqMode"),
 )
 
 internal fun readCodecSettings(
     getBoolean: (String, Boolean) -> Boolean, presetName: String?, getInt: (String, Int) -> Int,
-    leAudioModeName: String? = null,
+    leAudioModeName: String? = null, sbcXqModeName: String? = null,
 ) = CodecSettings(
     ultraLowLatencyMode = getBoolean("ultraLowLatencyMode", false),
     lowLatencyMode = getBoolean("lowLatencyMode", false),
@@ -152,6 +152,7 @@ internal fun readCodecSettings(
     offloadAptxHd = getBoolean("offloadAptxHd", true),
     offloadAac = getBoolean("offloadAac", false),
     offloadLdac = getBoolean("offloadLdac", false),
+    sbcXqMode = SbcXqMode.entries.find { it.name == sbcXqModeName } ?: SbcXqMode.OFF,
     preset = PriorityPreset.entries.find { it.name == presetName } ?: PriorityPreset.STOCK_ORDER,
     custom = CodecPolicy.defaults.filterKeys { it != 9 }.mapValues { (index, value) ->
         CodecPolicy.clamp(getInt("priority_$index", value))
@@ -186,6 +187,7 @@ internal fun CodecSettings.writeSettings(
     putBoolean("offloadAptxHd", offloadAptxHd)
     putBoolean("offloadAac", offloadAac)
     putBoolean("offloadLdac", offloadLdac)
+    putString("sbcXqMode", sbcXqMode.name)
     putString("preset", preset.name)
     custom.forEach { (index, priority) -> putInt("priority_$index", CodecPolicy.clamp(priority)) }
 }

@@ -8,6 +8,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticReportBuilderTest {
+    @Test fun sbcXqSettingsAndMeasurementsSurviveSnapshotStorage() {
+        val settings = CodecSettings(sbcXqMode = SbcXqMode.XQ_551)
+        val status = "sbc_xq_ready=1;sbc_xq_sw_ready=1;sbc_xq_mode=3;sbc_xq_target_bp=47;" +
+            "sbc_xq_hal_bp=38;sbc_xq_hal_mtu=663;sbc_xq_sw_bp=47;sbc_xq_kbps=552;sbc_xq_fb=0;sbc_xq_reason=applied;" +
+            "rva_sbc_setcfg=0x100;rva_sbc_enc_init=0x96bff8"
+        val events = "1 10ms SBC_XQ_CFG bp=47"
+        val snapshot = Snapshot(pid = 1, nativeStatus = "$status;rva_offload_rsp=0x110", nativeEvents = events)
+            .forStorage(Snapshot(pid = 1))
+        assertEquals(status, snapshot.nativeStatus)
+        assertEquals(events, snapshot.nativeEvents)
+        val report = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings, snapshot, emptyList())
+        val fields = report.substringAfter("[CodecSettings]").substringBefore("[Snapshot]").lines()
+        assertTrue("sbcXqMode=XQ_551" in fields)
+        assertFalse(fields.any { it.startsWith("sbcXqForceSoftware=") })
+        val observations = report.substringAfter("[Snapshot]").lines()
+        for (field in status.split(';')) assertTrue(field, field in observations)
+    }
+
     private val time = ZonedDateTime.parse("2026-01-02T03:04:05+09:00")
 
     @Test fun reportIncludesSavedExtensionsAndSeparateObservedState() {

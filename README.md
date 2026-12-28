@@ -13,6 +13,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 - **制限されている送信コーデックを解放**: `aptX HD` / `LHDC v5` / `Opus` を有効にし、純正の `SBC / AAC / aptX / LDAC / SSC` とあわせて利用可能にします。
 - **aptX Adaptive / aptX Lossless（実験的）に対応**: 内蔵モジュール（Companion）を導入すると、Snapdragon ADSP を使った **aptX Adaptive（44.1 / 48 / 96 kHz）** と **aptX Lossless（QHS・44.1 kHz）** に対応します。
+- **SBC XQ（初期設定オフ）** は、Dual Channel 対応機器で最大 617 kbps（44.1 kHz）または 648 kbps（48 kHz）を目標にします。「再生チューニング」で「自動」を選び、機器を再接続するか SBC を選び直してください。SBC のみソフトウェアでエンコードし、他のコーデックのハードウェアオフロード設定は維持します。接続先が非対応の場合や設定を拒否した場合は標準 SBC に戻ります。
 - **ADSP ハードウェアオフロード拡張**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。
 - **コーデック優先度・低遅延モードの調整**: 「高音質優先」「低遅延優先」「カスタム順序」の切り替えや、低遅延モード（LL / ULL・実験的）の設定ができます。
 - **サンプルレート（kHz）の高速切替**では、`system_server` のフックが A2DP の設定変更時に余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
@@ -123,7 +124,7 @@ APK ビルド時に Android NDK 29 で Companion モジュールを生成して�
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-C++ 単体テスト（`AptxAdaptiveCodecTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
+C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
 
 </details>
 

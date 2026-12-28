@@ -7,6 +7,47 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
+    @Test fun sbcXqRequiresBothNegotiationAndSoftwareHooks() {
+        for (mode in SbcXqMode.entries) {
+            for (status in listOf("", "sbc_xq_ready=1", "sbc_xq_sw_ready=1",
+                "sbc_xq_ready=1;sbc_xq_sw_ready=0;sbc_xq_hal_ready=1",
+                "sbc_xq_ready=0;sbc_xq_sw_ready=1;sbc_xq_hal_ready=1")) {
+                assertEquals(SbcXqMode.OFF, effectiveSbcXqMode(mode, status))
+            }
+            assertEquals(mode, effectiveSbcXqMode(mode, "sbc_xq_ready=1;sbc_xq_sw_ready=1;sbc_xq_hal_ready=0"))
+        }
+    }
+
+    @Test fun everyActiveXqModeDisablesSbcOffload() {
+        assertEquals(SbcXqMode.OFF, CodecSettings().sbcXqMode)
+        assertEquals(listOf(0, 1, 2, 3, 4), SbcXqMode.entries.map { it.nativeCode })
+        for (mode in SbcXqMode.entries) for (master in listOf(false, true)) {
+            val s = CodecSettings(masterEnabled = master, sbcXqMode = mode)
+            val suppress = master && mode != SbcXqMode.OFF
+            assertEquals(suppress, s.sbcXqActive)
+            assertEquals(if (suppress) false else null, CodecPolicy.isOffloadAllowedForCodecIndex(s, 0))
+            for (index in listOf(null, 0)) for (original in listOf(true, false))
+                assertEquals(original && !suppress,
+                    CodecPolicy.isOffloadSupportedCodec(s, CodecPolicy.CODEC_SBC, original, index))
+            assertEquals(if (suppress) -1 else null, CodecPolicy.offloadPriority(s, 0, 1001))
+            assertEquals(1001, CodecPolicy.priority(s, 0))
+            assertTrue(CodecPolicy.isOffloadSupportedCodec(s, CodecPolicy.CODEC_SBC, true, 2))
+            assertNull(CodecPolicy.offloadPriority(s, 2, 3001))
+        }
+    }
+
+    @Test fun sbcXqPreservesOtherOffloadCodecsEvenWithAnAmbiguousSbcId() {
+        val baseline = all.copy(unlockAptxAdaptive = true)
+        val xq = baseline.copy(sbcXqMode = SbcXqMode.AUTO)
+        for (index in listOf(1, 2, 3, 4, 5, baseline.sscIndex)) {
+            assertTrue(policy.isOffloadSupportedCodec(xq, policy.CODEC_SBC, true, index))
+            assertEquals(policy.isOffloadAllowedForCodecIndex(baseline, index),
+                policy.isOffloadAllowedForCodecIndex(xq, index))
+            assertEquals(policy.offloadPriority(baseline, index, 1001), policy.offloadPriority(xq, index, 1001))
+        }
+        assertEquals(policy.offloadOrder(baseline, offloads), policy.offloadOrder(xq, offloads))
+    }
+
     @Test fun fastSwitchDefaultsOnAndDoesNotChangeLatencyOrCodecPriorities() {
         val settings = CodecSettings()
         assertTrue(settings.fastSampleRateSwitch)

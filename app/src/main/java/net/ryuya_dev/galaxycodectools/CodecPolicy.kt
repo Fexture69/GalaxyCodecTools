@@ -2,6 +2,10 @@ package net.ryuya_dev.galaxycodectools
 
 internal enum class PriorityPreset { STOCK_ORDER, UNIVERSAL_HQ, LOW_LATENCY, CUSTOM }
 
+internal enum class SbcXqMode(val nativeCode: Int) {
+    OFF(0), AUTO(1), MAX_3M(2), XQ_551(3), XQ_452(4),
+}
+
 internal data class CodecSettings(
     val masterEnabled: Boolean = true,
     val unlockAptxAdaptive: Boolean = false,
@@ -12,6 +16,7 @@ internal data class CodecSettings(
     val offloadAptxHd: Boolean = true,
     val offloadAac: Boolean = false,
     val offloadLdac: Boolean = false,
+    val sbcXqMode: SbcXqMode = SbcXqMode.OFF,
     val preset: PriorityPreset = PriorityPreset.STOCK_ORDER,
     val custom: Map<Int, Int> = emptyMap(),
     val a2dpSinkMode: Boolean = false,
@@ -32,6 +37,7 @@ internal data class CodecSettings(
     val keepHighQualityInVoip: Boolean = false,
     val disableBluetoothMic: Boolean = false,
 ) {
+    val sbcXqActive get() = masterEnabled && sbcXqMode != SbcXqMode.OFF
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
@@ -157,6 +163,8 @@ internal object CodecPolicy {
         if (!lhdcv5Supported && codecIndex in 7..9) return null
         if (!settings.masterEnabled) return null
         return when (codecIndex) {
+            // 純正のオフロード HAL は SBC の Dual Channel を受け付けない。
+            0 -> if (settings.sbcXqActive) false else null
             6, 7, 9 -> false
             1 -> settings.offloadAac
             3 -> settings.unlockAptxHd && settings.offloadAptxHd
@@ -175,6 +183,7 @@ internal object CodecPolicy {
         if (!s.masterEnabled) return original
         // 切り替え中に古いアクティブ設定が残っていても、未知の ID はオフロードしない。
         if (id == CODEC_UNKNOWN) return false
+        if (activeIndex == null && id == CODEC_SBC && s.sbcXqActive) return false
         if (id == CODEC_APTX_ADAPTIVE) return isOffloadAllowedForCodecIndex(s, 5) == true
         if (activeIndex != null) isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported)?.let { return it }
         return original || when (id) {
@@ -212,6 +221,7 @@ internal object CodecPolicy {
     // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
     fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {
         if (!s.masterEnabled || type !in stock || (!s.lhdcv5Supported && type in 7..9)) return null
+        if (type == 0 && s.sbcXqActive) return -1
         // 純正配列に送信番号 10 が含まれても、ソフトウェア専用のため登録しない。
         if (type == 10) return if (s.unlockAptxLl && original != -1) -1 else null
         return priority(s, type, original).takeIf {
