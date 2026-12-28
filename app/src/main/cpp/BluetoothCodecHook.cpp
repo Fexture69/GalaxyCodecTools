@@ -195,6 +195,7 @@ using SbcSetCodecConfig = uint8_t (*)(void *, Info, bool, uint8_t *);
 std::atomic<SbcSetCodecConfig> originalSbcSetCodecConfig{};
 std::atomic<void (*)(void *)> originalSbcEncoderInit{};
 std::atomic<SbcXqMode> sbcXqMode{SbcXqMode::Off};
+std::atomic<bool> sbcXqOffload{false};
 std::atomic<bool> sbcXqAutoFallback{}, sbcXqPeerDual{};
 std::atomic<int> sbcXqPeerMaxBp{}, sbcXqTargetBp{}, sbcXqNegotiatedBp{}, sbcXqKbps{};
 std::atomic<int> sbcXqHalBp{}, sbcXqHalMtu{}, sbcXqSwBp{};
@@ -206,11 +207,14 @@ bool sbcXqPending{};
 int sbcXqHalRate{};
 std::array<uint8_t, 7> sbcXqLastConfig{};
 
-// フックの登録が一部だけ成功した場合は、純正の交渉結果を維持する。
+// 交渉に加えて、ソフトウェアまたは HAL のいずれかでビットプールを調整できることが必要。
+bool sbcXqHooksReady() {
+  return originalSbcSetCodecConfig && (originalSbcEncoderInit || originalUpdateConfig || originalHalConfig);
+}
+
 SbcXqMode effectiveSbcXqMode() {
   const auto mode = sbcXqMode.load();
-  if (mode == SbcXqMode::Off || !originalSbcSetCodecConfig || !originalSbcEncoderInit) return SbcXqMode::Off;
-  return mode;
+  return mode != SbcXqMode::Off && sbcXqHooksReady() ? mode : SbcXqMode::Off;
 }
 
 void clearSbcXqNegotiation(const char *reason) {
@@ -250,7 +254,8 @@ uint8_t sbcSetCodecConfigHook(void *self, Info peerCodecInfo, bool isCapability,
     clearSbcXqNegotiation("config_failed");
     return status;
   }
-  const auto config = computeSbcXqConfig(mode, peerCodecInfo, resultCodecConfig, sbcXqAutoFallback);
+  const auto config = computeSbcXqConfig(mode, peerCodecInfo, resultCodecConfig, sbcXqAutoFallback,
+                                        sbcXqOffload.load());
   const bool validPeer = peerCodecInfo && peerCodecInfo[0] >= 6 && !peerCodecInfo[2];
   const bool dual = validPeer && (peerCodecInfo[3] & 4);
   const int peerMax = validPeer ? peerCodecInfo[6] : 0;
@@ -309,15 +314,15 @@ void adjustSbcXqHal(uint8_t *hal, SbcXqHalRestore *restore = nullptr) {
   const auto mode = effectiveSbcXqMode();
   if (mode == SbcXqMode::Off || sbcXqAutoFallback) return;
   const auto adjusted = computeSbcXqHalAdjustment(mode, hz, minBp, maxBp, mtu);
-  // HAL の encodedAudioBitrate は bps。純正の計算が済んだ最終更新時だけ差し替える。
-  const auto rateBps = adjusted.bitrateBps();
+  // 純正の計算が済んだ最終更新時だけ、同じ単位でビットレートを差し替える。
   const auto oldRate = restore ? read(4) : 0;
-  if (restore && (adjusted.changed || oldRate != rateBps)) {
+  const auto newRate = adjusted.halEncodedBitrate(oldRate);
+  if (restore && (adjusted.changed || oldRate != newRate)) {
     restore->hal = hal;
     restore->rate = oldRate;
     restore->minBp = minBp;
     restore->maxBp = maxBp;
-    std::memcpy(hal + 4, &rateBps, sizeof(rateBps));
+    std::memcpy(hal + 4, &newRate, sizeof(newRate));
   }
   if (adjusted.changed) {
     std::memcpy(hal + 0x24, &adjusted.minBp, sizeof(adjusted.minBp));
@@ -329,8 +334,9 @@ void adjustSbcXqHal(uint8_t *hal, SbcXqHalRestore *restore = nullptr) {
   sbcXqHalBp = bp;
   sbcXqHalMtu = mtu;
   sbcXqHalRate = hz;
-  // ソフトウェア側の実測ビットプールから求めた値を優先する。
-  if (!sbcXqSwBp) sbcXqKbps = adjusted.bitrateKbps;
+  // 経路が切り替わったら直前のソフトウェア側の値を残さない。
+  sbcXqSwBp = 0;
+  sbcXqKbps = adjusted.bitrateKbps;
   if (changed) recordEvent("SBC_XQ_HAL", "hz=%d mtu=%d bp=%d->%d kbps=%d", hz, mtu, maxBp, bp, adjusted.bitrateKbps);
 }
 
@@ -585,14 +591,16 @@ void avdtSetconfigRejHook(void *scb, Info data) {
   if (enabled()) {
     const auto codec = currentCodec();
     ++avdtRejHits;
-    if (lastTxCodec == 0 && codec.id == 0 && effectiveSbcXqMode() != SbcXqMode::Off) {
+    if (lastTxCodec == 0 && codec.id == 0 && data && isAvdtConfigSignal(data[4]) &&
+        effectiveSbcXqMode() != SbcXqMode::Off) {
       std::lock_guard lock(sbcXqMutex);
       const bool wasPending = sbcXqPending;
       sbcXqPending = false;
-      if (wasPending && sbcXqNegotiatedBp >= 38 && data && shouldSbcXqFallbackOnAvdtRej(data[0])) {
+      if (wasPending && sbcXqNegotiatedBp >= 38 && shouldSbcXqFallbackOnAvdtRej(data[0], data[1], data[4])) {
         sbcXqAutoFallback = true;
         ++sbcXqRejHits;
-        recordEvent("SBC_XQ_REJ", "bp=%d err=%d", sbcXqNegotiatedBp.load(), int(data[0]));
+        recordEvent("SBC_XQ_REJ", "bp=%d err=%02x param=%02x sig=%u", sbcXqNegotiatedBp.load(),
+                    unsigned(data[0]), unsigned(data[1]), unsigned(data[4]));
         clearSbcXqNegotiation("auto_fallback");
       }
     }
@@ -1748,9 +1756,17 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq(
   const auto next = mode >= int(SbcXqMode::Auto) && mode <= int(SbcXqMode::Xq452)
       ? static_cast<SbcXqMode>(mode) : SbcXqMode::Off;
   resetSbcXq(next);
-  if (next != SbcXqMode::Off && (!originalSbcSetCodecConfig || !originalSbcEncoderInit ||
-      !originalHalConfig || !originalUpdateConfig || !originalStartSession))
-    requestInstall();
+  if (next != SbcXqMode::Off && !sbcXqHooksReady()) requestInstall();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXqOffload(
+    JNIEnv *, jclass, jboolean offload) {
+  const bool next = offload != JNI_FALSE;
+  std::lock_guard lock(sbcXqMutex);
+  if (sbcXqOffload == next) return;
+  sbcXqOffload = next;
+  resetSbcXqNegotiation();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1884,7 +1900,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "ll_create_fail=%" PRIu64 ";ll_fail_step=%s;ll_fail_rc=%d;loop_patch=%d;rva_loop_patch=0x%llx;"
       "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
       "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
-      "sbc_xq_ready=%d;sbc_xq_sw_ready=%d;sbc_xq_hal_ready=%d;sbc_xq_mode=%d;"
+      "sbc_xq_ready=%d;sbc_xq_sw_ready=%d;sbc_xq_hal_ready=%d;sbc_xq_mode=%d;sbc_xq_offload=%d;"
       "sbc_xq_hits=%" PRIu64 ";sbc_xq_hal_hits=%" PRIu64 ";sbc_xq_sw_hits=%" PRIu64 ";sbc_xq_rej_hits=%" PRIu64 ";"
       "sbc_xq_fb=%d;sbc_xq_peer_dual=%d;sbc_xq_peer_max_bp=%d;sbc_xq_target_bp=%d;"
       "sbc_xq_hal_bp=%d;sbc_xq_hal_mtu=%d;sbc_xq_sw_bp=%d;sbc_xq_kbps=%d;sbc_xq_reason=%s;"
@@ -1967,7 +1983,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(ll.setConfigOk), static_cast<unsigned long long>(ll.setConfigFail),
       ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
       active && originalSbcSetCodecConfig.load(), active && originalSbcEncoderInit.load(),
-      active && (originalUpdateConfig.load() || originalHalConfig.load()), int(effectiveSbcXqMode()),
+      active && (originalUpdateConfig.load() || originalHalConfig.load()), int(effectiveSbcXqMode()), sbcXqOffload.load(),
       sbcXqHits.load(), sbcXqHalHits.load(), sbcXqSwHits.load(), sbcXqRejHits.load(),
       sbcXqAutoFallback.load(), sbcXqPeerDual.load(), sbcXqPeerMaxBp.load(), sbcXqTargetBp.load(),
       sbcXqHalBp.load(), sbcXqHalMtu.load(), sbcXqSwBp.load(), sbcXqKbps.load(), sbcXqReason.load(),

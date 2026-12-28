@@ -29,6 +29,7 @@ prepare_hal() (
     fallback() {
         rm -f "$target" "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.build.tmp"
         resetprop -n debug.galaxycodectools.aptx_ad_hal 0 || true
+        resetprop -n debug.galaxycodectools.sbc_xq_hal 0 || true
         resetprop -n debug.galaxycodectools.aptx_ad_hal_state patch_failed || true
         exit 0
     }
@@ -81,6 +82,11 @@ prepare_hal() (
     # R2.2 を有効にできない端末でも、R2.1 は引き続き利用する。
     resetprop -n persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
     resetprop -n debug.galaxycodectools.aptx_ad_hal 1 || fallback
+    if "$patcher" audio-hal --verify-sbc "$target" >/dev/null 2>&1; then
+        resetprop -n debug.galaxycodectools.sbc_xq_hal 1 || true
+    else
+        resetprop -n debug.galaxycodectools.sbc_xq_hal 0 || true
+    fi
     resetprop -n debug.galaxycodectools.aptx_ad_hal_state pending_mount || true
 )
 

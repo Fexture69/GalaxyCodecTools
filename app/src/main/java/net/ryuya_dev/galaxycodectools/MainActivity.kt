@@ -64,6 +64,17 @@ internal fun needsBluetoothToggleForAptxLl(settings: CodecSettings, report: Snap
     report.updatedAt > 0 && settings.masterEnabled && settings.unlockAptxLl &&
         report.status["aptx_ll_ready"] == "1" && 10 !in CodecEvidence.from(report).supported
 
+private val Snapshot.crashGuardActive get() =
+    status["state"] == "crash_guard" || settingsState == "crash_guard" || systemState == "crash_guard"
+
+internal fun sbcXqRoute(
+    data: Map<String, String>, @Suppress("UNUSED_PARAMETER") props: Map<String, String>,
+): Int = when {
+    (data["sbc_xq_sw_bp"]?.toIntOrNull() ?: 0) > 0 -> R.string.sbc_xq_route_software
+    data["sbc_xq_sw_ready"] == "1" -> R.string.sbc_xq_route_software_ready
+    else -> R.string.unknown
+}
+
 class MainActivity : AppCompatActivity() {
     private val bundledVersion = BuildConfig.COMPANION_VERSION_NAME
     private val pendingStage get() = CompanionModuleInstaller.pendingStage(this)
@@ -116,7 +127,8 @@ class MainActivity : AppCompatActivity() {
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            "updatedAt", "settingsState", "systemState", "leAudioState", HFP_STATE_KEY -> update(store.snapshot())
+            "updatedAt", "hookReady", "offloadingSummary", MODULE_VERSION_CODE_KEY,
+            "settingsState", "systemState", "leAudioState", HFP_STATE_KEY -> update(store.snapshot())
         }
     }
 
@@ -167,9 +179,15 @@ class MainActivity : AppCompatActivity() {
         ConfigStore.playbackUpdates.observe(this) {
             if (navigation.selectedItemId == R.id.nav_diagnostics) update(store.snapshot())
         }
-        CompanionSession.operation.observe(this) {
+        CompanionSession.operation.observe(this) { operation ->
+            if (isFinishing || isDestroyed) return@observe
+            if (operation == CompanionOperation.BT_RESTART) {
+                Snackbar.make(content, R.string.bt_restarting, Snackbar.LENGTH_INDEFINITE)
+                    .setAnchorView(navigation).show()
+            } else {
+                showCompanionResult()
+            }
             update(store.snapshot())
-            if (!isFinishing && !isDestroyed) showCompanionResult()
         }
         val tab = state?.getInt("tab") ?: R.id.nav_settings
         if (tab == navigation.selectedItemId) show(tab) else navigation.selectedItemId = tab
@@ -254,6 +272,7 @@ class MainActivity : AppCompatActivity() {
                 CompanionOperation.UPDATE -> getString(R.string.companion_updating, bundledVersion)
                 CompanionOperation.QHS -> getString(R.string.qhs_preparing)
                 CompanionOperation.ADSP_CAPTURE -> getString(R.string.adsp_capturing)
+                CompanionOperation.BT_RESTART -> getString(R.string.bt_restarting)
                 CompanionOperation.REBOOT -> getString(R.string.companion_rebooting)
                 null -> getString(R.string.companion_pending)
             }
@@ -267,8 +286,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun bluetoothSyncBanner(): (Snapshot, Boolean) -> Unit {
+        val banner = card()
+        val container = banner.parent as MaterialCardView
+        container.setCardBackgroundColor(color(M.attr.colorErrorContainer))
+        val title = banner.label("", M.style.TextAppearance_Material3_TitleMedium, M.attr.colorOnErrorContainer)
+        title.isAccessibilityHeading = true
+        val detail = banner.label("", attr = M.attr.colorOnErrorContainer)
+        val restart = banner.button(R.string.bt_restart, ::confirmBluetoothRestart)
+        return { report, crashGuard ->
+            val state = BluetoothSyncState.from(report, BuildConfig.VERSION_CODE, settings)
+            container.isVisible = state.shouldWarn(crashGuard)
+            if (container.isVisible) {
+                when (state) {
+                    BluetoothSyncState.VERSION_MISMATCH -> {
+                        title.setText(R.string.bt_version_mismatch)
+                        detail.text = getString(R.string.bt_version_detail, report.moduleVersionCode, BuildConfig.VERSION_CODE)
+                    }
+                    BluetoothSyncState.HOOKS_INCOMPLETE -> {
+                        title.setText(R.string.bt_hooks_incomplete)
+                        detail.setText(R.string.bt_hooks_detail)
+                    }
+                    BluetoothSyncState.SBC_XQ_ROUTE_MISMATCH -> {
+                        title.setText(R.string.sbc_xq_restart_required)
+                        detail.setText(if (settings.sbcXqSoftwareOnly) R.string.sbc_xq_restart_enable
+                            else R.string.sbc_xq_restart_disable)
+                    }
+                    BluetoothSyncState.READY, BluetoothSyncState.NOT_LOADED -> Unit
+                }
+                restart.isEnabled = CompanionSession.operation.value == null
+            }
+        }
+    }
+
     private fun preferences() {
         val updateBanner = companionBanner()
+        val updateSyncBanner = bluetoothSyncBanner()
         val status = sectionCard(R.string.status_title)
         val badges = status.row()
         val badge = badges.badge()
@@ -290,6 +343,7 @@ class MainActivity : AppCompatActivity() {
         val shortcuts = status.row()
         shortcuts.rowButton(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
         shortcuts.rowButton(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
+        val restart = status.button(R.string.bt_restart, ::confirmBluetoothRestart)
 
         val updateLeAudio = leAudioCard()
         val updateCalls = callsCard()
@@ -410,8 +464,10 @@ class MainActivity : AppCompatActivity() {
             val btBlocked = state == "crash_guard"
             val settingsBlocked = report.settingsState == "crash_guard"
             val systemBlocked = report.systemState == "crash_guard"
-            val crashGuard = btBlocked || settingsBlocked || systemBlocked
+            val crashGuard = report.crashGuardActive
             reset.isVisible = crashGuard
+            updateSyncBanner(report, crashGuard)
+            restart.isEnabled = CompanionSession.operation.value == null
             when {
                 crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
                 !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
@@ -435,6 +491,8 @@ class MainActivity : AppCompatActivity() {
                 if (known) {
                     add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
                     add(updated(report))
+                } else if (!crashGuard) {
+                    add(getString(R.string.awaiting))
                 }
                 if (systemBlocked) {
                     add(getString(R.string.system_blocked))
@@ -788,15 +846,24 @@ class MainActivity : AppCompatActivity() {
             settings.ultraLowLatencyMode != next.ultraLowLatencyMode
         val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
             settings.sinkCodecs != next.sinkCodecs
+        val sbcRouteChanged = settings.sbcXqSoftwareOnly != next.sbcXqSoftwareOnly
         val previous = DiagnosticReportBuilder.settingsFields(settings)
         val changes = DiagnosticReportBuilder.settingsFields(next).filter { (key, value) -> previous[key] != value }
         appEvent("settings", changes.entries.joinToString())
         settings = next
         store.save(next)
         scroll.removeCallbacks(reminder)
-        if (showMessage) update(store.snapshot())
+        val report = if (showMessage) store.snapshot() else null
+        if (report != null) update(report)
         if (requestRefresh().isFailure) return
-        if (showMessage) {
+        if (report != null) {
+            if ((sbcRouteChanged || "sbcXqMode" in changes) && !report.crashGuardActive &&
+                BluetoothSyncState.from(report, BuildConfig.VERSION_CODE, next) == BluetoothSyncState.SBC_XQ_ROUTE_MISMATCH) {
+                Snackbar.make(content, R.string.sbc_xq_restart_required, Snackbar.LENGTH_LONG)
+                    .setAction(R.string.bt_restart_action) { confirmBluetoothRestart() }
+                    .setAnchorView(navigation).show()
+                return
+            }
             message(when {
                 "sbcXqMode" in changes -> R.string.sbc_xq_saved
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
@@ -1142,6 +1209,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun confirmBluetoothRestart() {
+        if (CompanionSession.operation.value != null) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.bt_restart)
+            .setMessage(R.string.bt_restart_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.bt_restart_action) { _, _ -> restartBluetooth() }
+            .show()
+    }
+
+    private fun restartBluetooth() {
+        if (CompanionSession.operation.value != null) return
+        CompanionSession.operation.value = CompanionOperation.BT_RESTART
+        val app = applicationContext
+        val handler = mainHandler
+        thread(name = "BluetoothRestart") {
+            val result = runCatching { CompanionModuleInstaller.restartBluetooth() }
+                .getOrElse { BluetoothRestartResult(false, output = it.toString()) }
+            try {
+                val appended = DiagnosticLogStore(app).append(
+                    if (result.success) "I" else "W", "APP", "bt_restart",
+                    "success=${result.success} notRunning=${result.notRunning} rootDenied=${result.rootDenied}",
+                )
+                if (appended) app.contentResolver.notifyChange(ConfigProvider.LOGS, null, 0)
+            } catch (_: Exception) {
+                // ログを保存できなくても再起動結果は通知する。
+            }
+            // 新しいプロセスの起動を待ち、画面回転後も表示中の画面から一度だけ再取得する。
+            handler.postDelayed({
+                CompanionSession.bluetoothRestartResult = result
+                CompanionSession.operation.value = null
+            }, if (result.success) 2_000L else 0L)
+        }
+    }
+
     private fun captureAdsp() {
         if (CompanionSession.operation.value != null) return
         CompanionSession.operation.value = CompanionOperation.ADSP_CAPTURE
@@ -1164,6 +1266,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showCompanionResult() {
+        CompanionSession.bluetoothRestartResult?.let { result ->
+            CompanionSession.bluetoothRestartResult = null
+            if (result.success) requestRefresh()
+            val message = when {
+                result.success -> R.string.bt_restarted
+                result.notRunning -> R.string.bt_not_running
+                result.rootDenied -> R.string.companion_root_denied
+                else -> R.string.bt_restart_failed
+            }
+            Snackbar.make(content, message, Snackbar.LENGTH_LONG).setTextMaxLines(4).setAnchorView(navigation).show()
+            return
+        }
         CompanionSession.adspMessage?.let {
             CompanionSession.adspMessage = null
             Snackbar.make(content, it, Snackbar.LENGTH_LONG).setTextMaxLines(4).setAnchorView(navigation).show()
@@ -1407,7 +1521,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sbcXqDiagnostics(data: Map<String, String>): String {
+    private fun sbcXqDiagnostics(data: Map<String, String>, props: Map<String, String>): String {
         val code = data["sbc_xq_mode"]?.toIntOrNull()
         val mode = SbcXqMode.entries.find { it.nativeCode == code } ?: return getString(R.string.unknown)
         fun hook(key: String) = getString(when (data[key]) {
@@ -1422,6 +1536,7 @@ class MainActivity : AppCompatActivity() {
             add(getString(R.string.sbc_xq_hook_state, hook("sbc_xq_ready"), hook("sbc_xq_hal_ready"),
                 hook("sbc_xq_sw_ready")))
             if (mode != SbcXqMode.OFF) {
+                add(getString(sbcXqRoute(data, props)))
                 add(getString(when (reason) {
                     "applied" -> R.string.sbc_xq_applied
                     "auto_fallback" -> R.string.sbc_xq_rejected
@@ -1443,7 +1558,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val halBp = measured("sbc_xq_hal_bp")
                 val mtu = measured("sbc_xq_hal_mtu")
-                if (halBp != null || mtu != null) {
+                if (softwareBp == null && (halBp != null || mtu != null)) {
                     add(getString(R.string.sbc_xq_hal_state, halBp ?: "—", mtu ?: "—"))
                 }
             }
@@ -1465,10 +1580,12 @@ class MainActivity : AppCompatActivity() {
             update(store.snapshot())
             refreshLog()
         }
+        val restart = content.button(R.string.bt_restart, ::confirmBluetoothRestart)
         // 診断タブを開いた時点で、ファイル保存を伴わない最新の再生診断をメモリへ同期する。
         runCatching { contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0) }
         diagnosticLogCard()
         update = { report ->
+            restart.isEnabled = CompanionSession.operation.value == null
             val data = report.status
             val props = deviceProperties(report)
             updateAdsp(props)
@@ -1486,7 +1603,7 @@ class MainActivity : AppCompatActivity() {
                 getString(R.string.hfp_state, stateLines(report.hfpState)),
                 getString(R.string.le_audio_state, stateLines(report.leAudioState)),
             ).joinToString("\n\n")
-            sbcXq.text = sbcXqDiagnostics(data)
+            sbcXq.text = sbcXqDiagnostics(data, props)
             native.text = buildString {
                 appendLine(companionStatus(props))
                 appendLine(qhsStatus(props))
@@ -1543,6 +1660,7 @@ class MainActivity : AppCompatActivity() {
             host.text = buildString {
                 appendLine("com.android.bluetooth  PID ${report.pid}")
                 appendLine(updated(report))
+                appendLine("moduleVersionCode=${report.moduleVersionCode} (app=${BuildConfig.VERSION_CODE})")
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
@@ -1753,7 +1871,7 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-private enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, REBOOT }
+private enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, BT_RESTART, REBOOT }
 
 internal enum class CompanionInstallState(val actionLabel: Int) {
     INACTIVE(R.string.companion_install),
@@ -1780,6 +1898,7 @@ private object CompanionSession {
     var resultAutomatic = false
     var result: InstallResult? = null
     var qhsResult: QhsToggleResult? = null
+    var bluetoothRestartResult: BluetoothRestartResult? = null
     var adspMessage: Int? = null
     // 診断レポートの生成スレッドからも、同じ不変の計測結果を参照する。
     @Volatile var lastAdspTelemetry: AdspTelemetrySnapshot? = null

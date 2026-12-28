@@ -7,24 +7,59 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
-    @Test fun sbcXqRequiresBothNegotiationAndSoftwareHooks() {
+    @Test fun sbcXqCompanionCannotEnableHardwareOffloadOrReconfigureTheEncoder() {
+        val requested = CodecSettings(sbcXqMode = SbcXqMode.AUTO, unlockAptxAdaptive = true,
+            sbcXqOffloadSupported = true)
+        val native = NativeConfiguration()
+        val calls = mutableListOf<CodecSettings>()
+        for (offload in listOf(false, false, true, true, false)) {
+            val snapshot = BluetoothConfiguration(requested, companion = true, sbcXqOffloadCompanion = offload)
+            assertTrue(snapshot.native.sbcXqSoftwareOnly)
+            assertFalse(snapshot.native.sbcXqHardwareOffload)
+            assertEquals(-1, CodecPolicy.offloadPriority(snapshot.native, 0, 1001))
+            native.apply(snapshot.native) { calls.add(it) }
+        }
+        assertEquals(listOf(requested.copy(sbcXqOffloadSupported = false)), calls)
+        assertFalse(BluetoothConfiguration(requested, false, false).native.unlockAptxAdaptive)
+    }
+
+    @Test fun sbcXqWaitsForNativeSbcOffloadToBeRemoved() {
+        val requested = CodecSettings(sbcXqMode = SbcXqMode.MAX_3M, unlockAptxAdaptive = true)
+        val config = BluetoothConfiguration(requested, companion = true, sbcXqOffloadCompanion = true)
+        assertEquals(requested, config.nativeForOffloading(""))
+        assertEquals(requested.copy(sbcXqMode = SbcXqMode.OFF), config.nativeForOffloading("2=3001,0=1001"))
+        assertEquals(-1, CodecPolicy.offloadPriority(config.native, 0, 1001))
+        assertEquals(requested, config.nativeForOffloading("0=-1,2=3001"))
+    }
+
+    @Test fun sbcXqRequiresNegotiationAndSoftwareEncoderEvenWithCompanion() {
         for (mode in SbcXqMode.entries) {
             for (status in listOf("", "sbc_xq_ready=1", "sbc_xq_sw_ready=1",
-                "sbc_xq_ready=1;sbc_xq_sw_ready=0;sbc_xq_hal_ready=1",
+                "sbc_xq_ready=1;sbc_xq_sw_ready=0;sbc_xq_hal_ready=1", "sbc_xq_ready=1;sbc_xq_hal_ready=1",
+                "sbc_xq_ready=1;sbc_xq_sw_ready=10", "sbc_xq_ready=10;sbc_xq_sw_ready=1",
                 "sbc_xq_ready=0;sbc_xq_sw_ready=1;sbc_xq_hal_ready=1")) {
                 assertEquals(SbcXqMode.OFF, effectiveSbcXqMode(mode, status))
+                assertEquals(SbcXqMode.OFF, effectiveSbcXqMode(mode, status, sbcXqOffloadCompanion = true))
             }
             assertEquals(mode, effectiveSbcXqMode(mode, "sbc_xq_ready=1;sbc_xq_sw_ready=1;sbc_xq_hal_ready=0"))
+            for (ready in 0..1) for (software in 0..1) for (hal in 0..1) {
+                val status = "sbc_xq_ready=$ready;sbc_xq_sw_ready=$software;sbc_xq_hal_ready=$hal"
+                val expected = if (ready == 1 && software == 1) mode else SbcXqMode.OFF
+                assertEquals(status, expected, effectiveSbcXqMode(mode, status, false))
+                assertEquals(status, expected, effectiveSbcXqMode(mode, status, true))
+            }
         }
     }
 
-    @Test fun everyActiveXqModeDisablesSbcOffload() {
+    @Test fun activeXqAlwaysDisablesSbcOffload() {
         assertEquals(SbcXqMode.OFF, CodecSettings().sbcXqMode)
         assertEquals(listOf(0, 1, 2, 3, 4), SbcXqMode.entries.map { it.nativeCode })
-        for (mode in SbcXqMode.entries) for (master in listOf(false, true)) {
-            val s = CodecSettings(masterEnabled = master, sbcXqMode = mode)
+        for (mode in SbcXqMode.entries) for (master in listOf(false, true)) for (hal in listOf(false, true)) {
+            val s = CodecSettings(masterEnabled = master, sbcXqMode = mode, sbcXqOffloadSupported = hal)
             val suppress = master && mode != SbcXqMode.OFF
             assertEquals(suppress, s.sbcXqActive)
+            assertEquals(suppress, s.sbcXqSoftwareOnly)
+            assertFalse(s.sbcXqHardwareOffload)
             assertEquals(if (suppress) false else null, CodecPolicy.isOffloadAllowedForCodecIndex(s, 0))
             for (index in listOf(null, 0)) for (original in listOf(true, false))
                 assertEquals(original && !suppress,
@@ -36,8 +71,21 @@ class CodecPolicyTest {
         }
     }
 
+    @Test fun sbcRouteSeparatesReadinessFromObservedConfiguration() {
+        val props = mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.SBC_XQ_HAL to "1")
+        val hooks = mapOf("sbc_xq_hal_ready" to "1", "sbc_xq_sw_ready" to "1")
+        assertEquals(R.string.sbc_xq_route_software_ready, sbcXqRoute(hooks, props))
+        assertEquals(R.string.sbc_xq_route_software_ready, sbcXqRoute(hooks, emptyMap()))
+        assertEquals(R.string.sbc_xq_route_software_ready, sbcXqRoute(hooks - "sbc_xq_hal_ready", props))
+        val hal = hooks + ("sbc_xq_hal_bp" to "38")
+        assertEquals(R.string.sbc_xq_route_software_ready, sbcXqRoute(hal, props))
+        assertEquals(R.string.sbc_xq_route_software_ready, sbcXqRoute(hal + ("sbc_xq_sw_bp" to "0"), props))
+        assertEquals(R.string.sbc_xq_route_software, sbcXqRoute(hal + ("sbc_xq_sw_bp" to "53"), props))
+        assertEquals(R.string.unknown, sbcXqRoute(hal - "sbc_xq_sw_ready", props))
+    }
+
     @Test fun sbcXqPreservesOtherOffloadCodecsEvenWithAnAmbiguousSbcId() {
-        val baseline = all.copy(unlockAptxAdaptive = true)
+        val baseline = all.copy(unlockAptxAdaptive = true, sbcXqOffloadSupported = true)
         val xq = baseline.copy(sbcXqMode = SbcXqMode.AUTO)
         for (index in listOf(1, 2, 3, 4, 5, baseline.sscIndex)) {
             assertTrue(policy.isOffloadSupportedCodec(xq, policy.CODEC_SBC, true, index))

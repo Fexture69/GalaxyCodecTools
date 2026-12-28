@@ -6,6 +6,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun sbcOffloadRequiresBothLiveHalFlags() {
+        val key = SnapdragonGuard.SBC_XQ_HAL
+        val active = mapOf(SnapdragonGuard.COMPANION to "1", key to "1")
+        assertTrue(SnapdragonGuard.sbcXqOffloadCompanionActive(SnapdragonGuard.deviceProperties(active, "$key=0")))
+        for (flag in active.keys) {
+            assertFalse(SnapdragonGuard.sbcXqOffloadCompanionActive(active - flag))
+            for (value in listOf("", "0", "true", " 1")) {
+                val live = SnapdragonGuard.deviceProperties(active + (flag to value), "$flag=1")
+                assertFalse(SnapdragonGuard.sbcXqOffloadCompanionActive(live))
+            }
+        }
+    }
+
     @Test fun nvmNameMustBeASingleSafeBasename() {
         assertEquals("gngbtnv20.b3f", SnapdragonGuard.extractBtNvmFileName("WCN7881 | 20 | gngbtnv20.b3f \r\n"))
         assertEquals("A_b-1.0", SnapdragonGuard.extractBtNvmFileName("A_b-1.0"))

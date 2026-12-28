@@ -121,6 +121,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configureSbcXq = runCatching {
         bindings.getMethod("configureSbcXq", Int::class.javaPrimitiveType)
     }.getOrNull()
+    private val configureSbcXqOffload = runCatching {
+        bindings.getMethod("configureSbcXqOffload", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureLeAudio = runCatching {
         bindings.getMethod("configureLeAudio", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -148,6 +151,16 @@ internal class NativeBridge(val loader: ClassLoader) {
 
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
     fun load() { bindings.getMethod("load").invoke(null) }
+    fun setSbcXqMode(mode: SbcXqMode) {
+        runCatching { configureSbcXq?.invoke(null, mode.nativeCode) }
+            .onFailure { hookWarning("configureSbcXq", it) }
+    }
+
+    fun setSbcXqOffload(offload: Boolean) {
+        runCatching { configureSbcXqOffload?.invoke(null, offload) }
+            .onFailure { hookWarning("configureSbcXqOffload", it) }
+    }
+
     fun configure(s: CodecSettings) {
         runCatching { configureCallAudio?.invoke(null, s.keepHighQualityInVoipActive || s.disableBluetoothMicActive) }
             .onFailure { hookWarning("configureCallAudio", it) }
@@ -163,8 +176,8 @@ internal class NativeBridge(val loader: ClassLoader) {
                 s.offloadAptxHd, CodecPolicy.priority(s, 6))
         }
         // ホット更新前のライブラリに追加の JNI 入口がなくても従来の設定を適用する。
-        runCatching { configureSbcXq?.invoke(null, if (s.sbcXqActive) s.sbcXqMode.nativeCode else 0) }
-            .onFailure { hookWarning("configureSbcXq", it) }
+        setSbcXqOffload(false)
+        setSbcXqMode(if (s.sbcXqActive) s.sbcXqMode else SbcXqMode.OFF)
         runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
             .onFailure { hookWarning("configureAptxAdaptive", it) }
         runCatching { configureAptxLl?.invoke(null, s.masterEnabled && s.unlockAptxLl) }
@@ -272,7 +285,7 @@ class HookEntry : XposedModule() {
                 withApplication(target) { app ->
                     recordStart(app, false, props)
                     if (target == HOST) app.exchange("report", Snapshot(nativeStatus = "state=unsupported_soc",
-                        properties = props.summary()).bundle())
+                        moduleVersionCode = BuildConfig.VERSION_CODE, properties = props.summary()).bundle())
                 }
                 return
             }
@@ -315,6 +328,7 @@ class HookEntry : XposedModule() {
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
             if (context.packageName == SETTINGS) return context.reportSettings(reason)
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
+                moduleVersionCode = BuildConfig.VERSION_CODE,
                 snapdragonSupported = supported, properties = props.summary()).bundle())
         }
         val data = if (supported) context.readConfiguration() else null

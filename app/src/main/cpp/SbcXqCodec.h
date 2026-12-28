@@ -15,9 +15,14 @@ struct SbcXqConfig {
   uint32_t sampleRateHz{};
 };
 
+// デュアルチャンネル、8 サブバンド、16 ブロックで ADSP の上限（切り上げ後 584 kbps、211 バイト）を守る。
+constexpr uint8_t sbcXqOffloadMaxBitpool(int sampleRateHz) {
+  return sampleRateHz == 48000 ? 45 : 49;
+}
+
 // 純正が合意した周波数、フレーム構成、最小ビットプールは維持する。
 inline SbcXqConfig computeSbcXqConfig(SbcXqMode mode, const uint8_t *peerInfo,
-                                     const uint8_t *resultInfo, bool autoFallback) {
+                                     const uint8_t *resultInfo, bool autoFallback, bool offload = false) {
   if (mode == SbcXqMode::Off) return {false, "off"};
   if (autoFallback) return {false, "auto_fallback"};
   if (!peerInfo || !resultInfo || peerInfo[0] < 6 || resultInfo[0] < 6 || peerInfo[2] || resultInfo[2])
@@ -30,18 +35,20 @@ inline SbcXqConfig computeSbcXqConfig(SbcXqMode mode, const uint8_t *peerInfo,
   const auto peerMaxBp = peerInfo[6], resultMinBp = resultInfo[5];
   if (peerMaxBp < 38 || resultMinBp > 38) return {false, "peer_bitpool_too_low"};
 
-  const uint8_t specCap = samp == 0x10 ? 51 : 53;
+  const uint32_t sampleRateHz = samp == 0x10 ? 48000 : 44100;
+  uint8_t specCap = sampleRateHz == 48000 ? 51 : 53;
+  if (offload) specCap = std::min(specCap, sbcXqOffloadMaxBitpool(sampleRateHz));
   uint8_t modeCap = specCap;
   switch (mode) {
     case SbcXqMode::Auto:
     case SbcXqMode::Max3m: break;
-    case SbcXqMode::Xq551: modeCap = 47; break;
-    case SbcXqMode::Xq452: modeCap = 38; break;
+    case SbcXqMode::Xq551: modeCap = std::min<uint8_t>(specCap, 47); break;
+    case SbcXqMode::Xq452: modeCap = std::min<uint8_t>(specCap, 38); break;
     default: return {false, "off"};
   }
   const auto targetBp = std::min(peerMaxBp, modeCap);
   if (targetBp < resultMinBp) return {false, "min_exceeds_target"};
-  SbcXqConfig config{true, "applied", {}, targetBp, samp == 0x10 ? 48000u : 44100u};
+  SbcXqConfig config{true, "applied", {}, targetBp, sampleRateHz};
   std::copy_n(resultInfo, config.outResult.size(), config.outResult.begin());
   config.outResult[3] = samp | 0x04;
   config.outResult[6] = targetBp;
@@ -70,20 +77,34 @@ struct SbcXqHalAdjustment {
   bool changed;
 
   constexpr int32_t bitrateBps() const { return bitrateKbps * 1000; }
+
+  // 純正値が bps の場合だけ換算し、未設定時は Samsung / QTI の kbps を使う。
+  constexpr int32_t halEncodedBitrate(int32_t existingRate) const {
+    return existingRate >= 10000 ? bitrateBps() : bitrateKbps;
+  }
 };
 
 constexpr SbcXqHalAdjustment computeSbcXqHalAdjustment(SbcXqMode mode, int hz, int minBp,
                                                        int maxBp, int peerMtu) {
   // 純正が上下限を同じ値に固定した場合に限り、実効 MTU に合わせて両方を下げる。
   const int lowerBound = minBp == maxBp && maxBp > 38 ? 2 : minBp;
-  const int targetBp = clampSbcXqBitpoolForMtu(mode, hz, lowerBound, maxBp, peerMtu);
+  // 交渉後に経路が変わっても、HAL では最小ビットプールより ADSP の上限を優先する。
+  const int mtuCap = clampSbcXqBitpoolForMtu(mode, hz, lowerBound, maxBp, peerMtu);
+  const int targetBp = std::min<int>(mtuCap, sbcXqOffloadMaxBitpool(hz));
   return {std::min(minBp, targetBp), targetBp, sbcDualChannelBitrateKbps(hz, 8, 16, targetBp),
           targetBp != maxBp};
 }
 
-constexpr bool shouldSbcXqFallbackOnAvdtRej(uint8_t err) {
-  // 成功と一時的な状態競合はコーデック設定の拒否に含めない。
-  return err != 0 && err != 0x31;
+constexpr bool isAvdtConfigSignal(uint8_t sig) {
+  return sig == 3 || sig == 9;  // SETCONFIG または RECONFIGURE
+}
+
+constexpr bool shouldSbcXqFallbackOnAvdtRej(uint8_t err, uint8_t param, uint8_t sig) {
+  if (!isAvdtConfigSignal(sig)) return false;
+  // A2DP のコーデック固有エラーはカテゴリが省略されても拾う。
+  if (err >= 0xc1 && err <= 0xce) return true;
+  // 成功と再構成時の一時的な競合（SEP_IN_USE、BAD_STATE）は設定の拒否に含めない。
+  return param == 0x07 && err != 0 && err != 0x13 && err != 0x31;
 }
 
 // 初期化時の整数除算で目標値に届く最小の入力を求める。固定費の切り捨ては純正と同じ順序で行う。

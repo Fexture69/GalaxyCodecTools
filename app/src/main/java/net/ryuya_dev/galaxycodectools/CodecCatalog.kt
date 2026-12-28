@@ -95,7 +95,7 @@ internal object CodecCatalog {
     }
 
     val entries = listOf(
-        CodecEntry("SBC", 0, Category.STOCK_ENHANCEABLE, "328 / up to 617 (XQ)", "44.1 / 48", "16", "ADSP / SW",
+        CodecEntry("SBC", 0, Category.STOCK_ENHANCEABLE, "328 / up to 648 (XQ)", "44.1 / 48", "16", "ADSP / SW",
             R.string.stock_sbc, R.string.change_sbc),
         CodecEntry("AAC", 1, Category.STOCK_ENHANCEABLE, "256", "44.1 / 48", "16", "SW / ADSP",
             R.string.stock_aac, R.string.change_aac),

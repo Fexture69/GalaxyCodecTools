@@ -78,8 +78,13 @@ internal data class CodecDiagnostic(
     fun selectable() = "$index:$name:$sampleRate:$channelMode"
 }
 
-internal fun effectiveSbcXqMode(requested: SbcXqMode, status: String): SbcXqMode =
-    if (status.contains("sbc_xq_ready=1") && status.contains("sbc_xq_sw_ready=1")) requested else SbcXqMode.OFF
+internal fun effectiveSbcXqMode(
+    requested: SbcXqMode, status: String, @Suppress("UNUSED_PARAMETER") sbcXqOffloadCompanion: Boolean = false,
+): SbcXqMode {
+    if (requested == SbcXqMode.OFF) return requested
+    val fields = ";$status;"
+    return if (";sbc_xq_ready=1;" in fields && ";sbc_xq_sw_ready=1;" in fields) requested else SbcXqMode.OFF
+}
 
 internal fun nativeStateSignature(status: String): String = buildString {
     append(status.substringBefore(';'))
@@ -115,6 +120,7 @@ internal class CodecSummaries(supported: String, priorities: String, offloading:
         private set
     @Volatile var offloading = offloading
         private set
+    private var initialized = offloading.isNotEmpty()
 
     // 実測値の反映と空欄の補完を直列化し、他のスレッドで取得した実測値を守る。
     @Synchronized fun recordSupported(types: String) {
@@ -123,6 +129,7 @@ internal class CodecSummaries(supported: String, priorities: String, offloading:
 
     // 初期化時の引数は確定値なので、空配列でも前回のオフロード対象などを残さない。
     @Synchronized fun recordInit(priorities: String, offloading: String, fallback: () -> String) {
+        initialized = true
         this.priorities = priorities
         this.offloading = offloading
         if (supported.isEmpty()) supported = fallback()
@@ -138,7 +145,8 @@ internal class CodecSummaries(supported: String, priorities: String, offloading:
     }
 
     @Synchronized fun recordOffloading(summary: String): Boolean {
-        if (summary.isEmpty() || offloading == summary) return false
+        // 再計算した候補で、ネイティブへ渡した初期化時の値を上書きしない。
+        if (initialized || summary.isEmpty() || offloading == summary) return false
         offloading = summary
         return true
     }
@@ -275,9 +283,18 @@ private class CodecRequest(
     val service: Any, val device: BluetoothDevice, val config: Config, val method: Method, val type: Int,
 )
 
-private data class BluetoothConfiguration(val requested: CodecSettings, val companion: Boolean) {
-    val native = if (!companion && requested.unlockAptxAdaptive) requested.copy(unlockAptxAdaptive = false)
-        else requested
+internal data class BluetoothConfiguration(
+    val requested: CodecSettings, val companion: Boolean, val sbcXqOffloadCompanion: Boolean,
+) {
+    val native = requested.copy(
+        unlockAptxAdaptive = requested.unlockAptxAdaptive && companion,
+        sbcXqOffloadSupported = false,
+    )
+
+    // 起動時のオフロード対象に SBC が残っている間は、Dual Channel の交渉を保留する。
+    fun nativeForOffloading(summary: String): CodecSettings =
+        if (native.sbcXqActive && (sbcOffloadPriority(summary) ?: -1) >= 0) native.copy(sbcXqMode = SbcXqMode.OFF)
+        else native
 }
 
 // 設定の読み直しとネイティブの初期化完了は独立している。成功した設定だけを記録する。
@@ -609,10 +626,13 @@ internal class A2dpHooks(
 
     @Synchronized private fun refresh(requested: CodecSettings): Boolean {
         if (retired) return false
-        val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
+        val props = properties
+        val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(props)
+        val sbcXqOffloadCompanion = SnapdragonGuard.sbcXqOffloadCompanionActive(props)
         val previous = configuration
-        val snapshot = previous?.takeIf { it.requested == requested && it.companion == companion }
-            ?: BluetoothConfiguration(requested, companion)
+        val snapshot = previous?.takeIf {
+            it.requested == requested && it.companion == companion && it.sbcXqOffloadCompanion == sbcXqOffloadCompanion
+        } ?: BluetoothConfiguration(requested, companion, sbcXqOffloadCompanion)
         if (snapshot !== previous) {
             reports.advance()
             leAudio.apply(requested)
@@ -626,7 +646,8 @@ internal class A2dpHooks(
     private fun updateNative(snapshot: BluetoothConfiguration, changed: Boolean): Boolean {
         val requested = snapshot.requested
         val companion = snapshot.companion
-        val next = snapshot.native
+        val sbcXqOffloadCompanion = snapshot.sbcXqOffloadCompanion
+        val next = snapshot.nativeForOffloading(summaries.offloading)
         runCatching { nativeConfiguration.apply(next, bridge::configure) }.onFailure {
             awaitingNative = true
             applySettings(disabled)
@@ -646,8 +667,16 @@ internal class A2dpHooks(
             unlockAptxLl = next.unlockAptxLl && status.contains("aptx_ll_ready=1"),
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
-            sbcXqMode = effectiveSbcXqMode(next.sbcXqMode, status),
+            // 交渉を保留中でも、次の初期化に渡すオフロード配列には要求された設定を使う。
+            sbcXqMode = effectiveSbcXqMode(requested.sbcXqMode, status, sbcXqOffloadCompanion),
         )
+        // ホット更新前のライブラリに残ったオフロード設定も解除する。
+        if (status.contains("sbc_xq_offload=1")) bridge.setSbcXqOffload(false)
+        // 旧ライブラリは HAL だけでも有効と報告するため、ソフトウェア経路を確認できるまで停止する。
+        val targetMode = if (next.sbcXqActive) effectiveSettings.sbcXqMode else SbcXqMode.OFF
+        if (status.contains("sbc_xq_mode=") && !status.contains("sbc_xq_mode=${targetMode.nativeCode}")) {
+            bridge.setSbcXqMode(targetMode)
+        }
         // 初期化が遅れている場合だけ、純正の初期化経路で設定を読み直さず対応状況を確認する。
         awaitingNative = next.masterEnabled && (!effectiveSettings.masterEnabled ||
             (next.unlockAptxAdaptive && !effectiveSettings.unlockAptxAdaptive) ||
@@ -676,7 +705,7 @@ internal class A2dpHooks(
                 "aacOffload=${flag(requested.offloadAac, masterEnabled && offloadAac)} " +
                 "ldacOffload=${flag(requested.offloadLdac, masterEnabled && offloadLdac)} " +
                 "sbcXq=${if (sbcXqActive) sbcXqMode else SbcXqMode.OFF} " +
-                "sbcSw=${flag(requested.sbcXqActive, sbcXqActive)} " +
+                "sbcXqOffload=$sbcXqHardwareOffload(companion=$sbcXqOffloadCompanion) sbcSw=$sbcXqSoftwareOnly " +
                 "sink=${flag(requested.a2dpSinkMode, sinkEnabled)} preset=$preset"
         }
         if (effective != lastEffective) {
@@ -701,6 +730,7 @@ internal class A2dpHooks(
     }
 
     fun snapshot(status: String = nativeStatus()) = Snapshot(
+        moduleVersionCode = BuildConfig.VERSION_CODE,
         nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = summaries.supported,
         profileDiag = profileDiag.get(), leAudioState = leAudio.stateSummary(), hfpState = headset.stateSummary(),
         prioritiesSummary = summaries.priorities, offloadingSummary = summaries.offloading,
@@ -947,7 +977,11 @@ internal class A2dpHooks(
         registerNative(resolver, sourceOwner, "init", sync = true) { method, chain, result ->
             val (prioritySlot, offloadSlot) = resolver.configPositions(method)
             val configs = chain.args[prioritySlot]
-            summaries.recordInit(summarize(configs), summarize(chain.args[offloadSlot])) { fallbackTypes(configs) }
+            synchronized(this) {
+                summaries.recordInit(summarize(configs), summarize(chain.args[offloadSlot])) { fallbackTypes(configs) }
+                // 同じプロセスで再初期化された場合も、確定した経路に合わせて交渉を再開または停止する。
+                configuration?.takeIf { it.native.sbcXqActive }?.let { updateNative(it, changed = false) }
+            }
             if (getter != null) runCatching {
                 getter.isAccessible = true
                 CodecCompat.types(getter.invoke(chain.thisObject), settings.lhdcv5Supported)

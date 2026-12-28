@@ -6,6 +6,7 @@ import android.os.Process
 import androidx.lifecycle.MutableLiveData
 
 internal const val REPORT_SEQUENCE = "reportSequence"
+internal const val MODULE_VERSION_CODE_KEY = "moduleVersionCode"
 
 // 同じ Bluetooth プロセスから並行して届いた報告は生成時の順番で受け付ける。
 internal class ReportOrder {
@@ -58,6 +59,7 @@ internal data class Snapshot(
     val systemState: String = "",
     val leAudioState: String = "",
     val hfpState: String = "",
+    val moduleVersionCode: Int = 0,
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
@@ -81,6 +83,7 @@ internal data class Snapshot(
         putString("prioritiesSummary", DiagnosticText.clean(prioritiesSummary))
         putString("offloadingSummary", DiagnosticText.clean(offloadingSummary))
         putBoolean("hookReady", hookReady)
+        putInt(MODULE_VERSION_CODE_KEY, moduleVersionCode)
         putBoolean("snapdragonSupported", snapdragonSupported)
         putInt("pid", pid)
         putLong("updatedAt", updatedAt)
@@ -112,6 +115,7 @@ internal data class Snapshot(
                 field("missingHooks"), field("settingsState").take(64), field("nativeEvents"), field("profileDiag", 2048),
                 field("systemState", SYSTEM_AUDIO_STATE_LIMIT), field("leAudioState", LE_AUDIO_STATE_LIMIT),
                 field(HFP_STATE_KEY, HFP_STATE_LIMIT),
+                moduleVersionCode = data.getInt(MODULE_VERSION_CODE_KEY, 0),
             )
         }
     }
@@ -283,6 +287,7 @@ internal class ConfigStore(context: Context) {
             .putString("prioritiesSummary", s.prioritiesSummary)
             .putString("offloadingSummary", s.offloadingSummary)
             .putBoolean("hookReady", s.hookReady)
+            .putInt(MODULE_VERSION_CODE_KEY, s.moduleVersionCode)
             .putBoolean("snapdragonSupported", s.snapdragonSupported)
             .putInt("pid", s.pid)
             .putString("properties", s.properties)

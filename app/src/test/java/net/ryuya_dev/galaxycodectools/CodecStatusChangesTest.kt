@@ -94,7 +94,20 @@ class CodecStatusChangesTest {
         summaries.recordInit("0=200", "") { error("実測値を保持する") }
         assertEquals("0=200", summaries.priorities)
         assertEquals("", summaries.offloading)
+        assertFalse(summaries.recordOffloading("0=1001"))
         assertEquals("0=SBC,1=AAC", summaries.supported)
+    }
+
+    @Test fun recalculatingOffloadPrioritiesDoesNotReplaceTheLastNativeInit() {
+        val summaries = CodecSummaries("", "", "")
+        summaries.recordInit("0=1001", "0=1001,2=3001") { "0=SBC" }
+        assertFalse(summaries.recordOffloading("0=-1,2=3001"))
+        assertEquals("0=1001,2=3001", summaries.offloading)
+        val restored = CodecSummaries(summaries.supported, summaries.priorities, summaries.offloading)
+        assertFalse(restored.recordOffloading("0=-1,2=3001"))
+        restored.recordInit("0=1001", "0=-1,2=3001") { error("実測値を保持する") }
+        assertFalse(restored.recordOffloading("0=1001,2=3001"))
+        assertEquals("0=-1,2=3001", restored.offloading)
     }
 
     private class Service {

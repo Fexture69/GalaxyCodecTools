@@ -39,6 +39,7 @@ bind_mounted=0
 fail_hal() {
     echo "$1: $2"
     resetprop debug.galaxycodectools.aptx_ad_hal 0
+    resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
     resetprop debug.galaxycodectools.aptx_ad_hal_state "$1" || true
     resetprop debug.galaxycodectools.aptx_ad_hal_proc "${3:-none}" || true
     exit 0
@@ -172,6 +173,11 @@ verify_hal() (
         fail_hal mount_failed "R2.1 を設定できませんでした"
 
     verify_processes || fail_hal mount_failed "再起動後の HAL の適用を確認できません" "$proc_state"
+    if run_in_init_ns "$patcher" "$patch_command" --verify-sbc "$stock" >/dev/null 2>&1; then
+        resetprop debug.galaxycodectools.sbc_xq_hal 1 || true
+    else
+        resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
+    fi
     if [ "$bind_mounted" = 1 ]; then
         case "$proc_state" in verified|restarted_verified) proc_state=bind_$proc_state ;; esac
     fi

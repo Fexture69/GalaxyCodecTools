@@ -6,6 +6,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun moduleVersionSurvivesBundleAndStorageRoundTrip() {
+        val previous = Snapshot(pid = 12, updatedAt = 10L, hookReady = true, sinkMode = false)
+        assertEquals(0, previous.moduleVersionCode)
+        val report = previous.copy(moduleVersionCode = 42)
+        val data = report.bundle()
+        assertEquals(42, data.getInt("moduleVersionCode"))
+        val stored = Snapshot.from(data).forStorage(previous)
+        assertTrue(stored.needsWrite(previous))
+        assertEquals(report, Snapshot.from(stored.bundle()))
+
+        // バージョンを送らない旧版に戻っても、直前のバージョンを引き継がない。
+        data.remove("moduleVersionCode")
+        val legacy = Snapshot.from(data).forStorage(stored)
+        assertEquals(previous, legacy)
+        assertTrue(legacy.needsWrite(stored))
+    }
+
     @Test fun sbcXqSettingsDefaultOffAndRoundTripAcrossAllModes() {
         val values = mutableMapOf<String, Any>()
         fun read() = readCodecSettings(
@@ -17,11 +34,13 @@ class ConfigStoreTest {
         for (mode in SbcXqMode.entries) {
             val saved = defaults.copy(sbcXqMode = mode)
             values.clear()
-            saved.writeSettings(values::set, values::set, values::set)
+            saved.copy(sbcXqOffloadSupported = true).writeSettings(values::set, values::set, values::set)
+            assertFalse("sbcXqOffloadSupported" in values)
             assertEquals(mode.name, values["sbcXqMode"])
             assertFalse("sbcXqForceSoftware" in values)
             assertEquals(saved, read())
-            // 旧版でソフトウェア処理を無効にしていても、XQ 有効時は必ず SBC のオフロードを止める。
+            // 旧版の設定値では実行時のオフロード対応を有効にできない。
+            values["sbcXqOffloadSupported"] = true
             values["sbcXqForceSoftware"] = false
             assertEquals(saved, read())
             assertEquals(mode == SbcXqMode.OFF, CodecPolicy.isOffloadSupportedCodec(read(), CodecPolicy.CODEC_SBC, true))

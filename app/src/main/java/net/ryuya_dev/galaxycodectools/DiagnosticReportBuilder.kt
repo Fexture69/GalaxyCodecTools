@@ -158,6 +158,7 @@ internal object DiagnosticReportBuilder {
             appendLine("pid=$pid")
             appendLine("snapdragonSupported=$snapdragonSupported")
             appendLine("hookReady=$hookReady")
+            appendLine("moduleVersionCode=$moduleVersionCode")
             appendLine("settingsState=$settingsState")
             appendLine("leAudioState=$leAudioState")
             appendLine("hfpState=$hfpState")

@@ -1,4 +1,3 @@
-#define PATCHER_TEST
 #include "patch_bt_audio_hal.cpp"
 #include <cassert>
 
@@ -82,7 +81,7 @@ void save(const std::string &path, const Bytes &data) {
   assert(file.write(reinterpret_cast<const char *>(data.data()), data.size()));
 }
 
-void testLdac(const std::string &source, const std::string &result, bool page, bool stripped) {
+Bytes ldacFixture(bool page, bool stripped) {
   auto stock = fixture(Layout::WithSsc, stripped);
   if (!stripped) put(stock, 0x240 + offsetof(Section, size), Address{96});
   put(stock, 0x620, 2u);
@@ -101,6 +100,11 @@ void testLdac(const std::string &source, const std::string &result, bool page, b
     put(stock, 0x1304, 0xd503201fu);
     put(stock, 0x1308, 0x10270869u);
   }
+  return stock;
+}
+
+void testLdac(const std::string &source, const std::string &result, bool page, bool stripped) {
+  auto stock = ldacFixture(page, stripped);
   auto check = [&](const Bytes &data, bool aptxOnly) {
     save(source, data);
     try { patchFile(source.c_str(), nullptr, aptxOnly); }
@@ -139,6 +143,255 @@ void testLdac(const std::string &source, const std::string &result, bool page, b
   }
 }
 
+// 実機の検証部分と同じ分岐距離を使い、能力コピーは先頭から 160 命令より後に置く。
+void putAddress(Bytes &data, Address pc, unsigned reg, Address target, bool page) {
+  const uint32_t imm = page ? (target >> 12) - (pc >> 12) : target - (pc + 4);
+  const auto adr = 0x10000000u | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | reg;
+  put(data, pc - 0x3000, page ? adr | 0x80000000u : 0xd503201fu);
+  put(data, pc - 0x3000 + 4, page ? 0x91000000u | (uint32_t(target & 4095) << 10) | (reg << 5) | reg : adr);
+}
+
+void putCopy(Bytes &data, Address pc, bool page, Address cap) {
+  const auto at = pc - 0x3000;
+  const unsigned parent = page ? 22 : 19;
+  put(data, at - 16, 0x91004000u | (parent << 5));
+  putAddress(data, pc - 12, 1, cap, page);
+  put(data, at - 4, page ? 0xd503201fu : 0xb900a808u | (parent << 5));
+  put(data, at, 0x80000000u | Elf::branch(pc, 0x5600));
+  put(data, at + 4, 0xd503201fu);
+  put(data, at + (page ? 8 : 4), (page ? 0xb900881fu : 0xb900a81fu) | (parent << 5));
+}
+
+Bytes sbcFixture(bool page, bool stripped, unsigned reg) {
+  auto data = ldacFixture(page, stripped);
+  data.resize(0x3000);
+  put(data, 120, Segment{1, 5, 0x1000, 0x4000, 0, 0x1800, 0x1800, 4096});
+  if (!stripped) {
+    put(data, 0x240 + offsetof(Section, size), Address{144});
+    put(data, 0x280, Section{0, 3, 0, 0x1800, 0x800, 512, 0, 0, 1, 0});
+    put(data, 0x2c0 + offsetof(Section, size), Address{0x1800});
+  }
+  std::memcpy(data.data() + 0x800, data.data() + 0x400, 256);
+  put(data, 0x510, Dynamic{5, 0x1800});
+  put(data, 0x520, Dynamic{10, 512});
+  put(data, 0x624, std::array<uint32_t, 3>{2, 2, 1});
+  put(data, 0x360, Symbol{256, 0x12, 0, 1, 0x4730, 8});
+  put(data, 0x378, Symbol{320, 0x12, 0, 1, 0x4740, 8});
+  std::strcpy(reinterpret_cast<char *>(data.data() + 0x900),
+              "_ZN20BluetoothAudioCodecs30IsOffloadSbcConfigurationValid");
+  std::strcpy(reinterpret_cast<char *>(data.data() + 0x940),
+              "_ZN20BluetoothAudioCodecs31GetA2dpOffloadCodecCapabilities");
+  put(data, 0x1730, 0xd503245fu);
+  put(data, 0x1734, Elf::branch(0x4734, 0x4a00));
+  put(data, 0x1740, 0xd503245fu);
+  put(data, 0x1744, Elf::branch(0x4744, 0x5000));
+  for (auto at = 0x1a00; at < 0x2600; at += 4) put(data, at, 0xd503201fu);
+  put(data, 0x1a00, 0xd503233fu);
+  put(data, 0x1a28, 0xaa0003e0u | reg);
+  put(data, 0x1a34, 0xb9404808u);
+  put(data, 0x1a38, 0x340003a8u);
+  const Address cap = stripped ? 0x7c070 : 0x1a00;
+  putAddress(data, 0x4aac, reg == 28 ? 27 : 28, cap, page);
+  put(data, 0x1ab4, 0xb9400801u | (reg << 5));
+  for (unsigned i = 0; i < 5; ++i)
+    put(data, 0x1abc + 4 * i, (0x39403002u + i * 1025) | (reg << 5));
+  if (page) {
+    put(data, 0x1ad0, 0xb9401407u | (reg << 5));
+    put(data, 0x1ad4, 0xb9401808u | (reg << 5));
+  } else put(data, 0x1ad0, 0x2942a007u | (reg << 5));
+  put(data, 0x1c00, 0x5400006bu);
+  put(data, 0x1c04, 0x52800020u);
+  put(data, 0x1c08, 0x14000007u);
+  put(data, 0x1c0c, 0x94000100u);
+  put(data, 0x1c20, 0x2a1f03e0u);
+  put(data, 0x1c24, 0xf94016a8u);
+  put(data, 0x1c50, 0xd65f03c0u);
+  put(data, 0x2000, 0xd503233fu);
+  putCopy(data, 0x528c, page, cap);
+  put(data, 0x2510, 0xd65f03c0u);
+  put(data, 0x2600, 0xd503233fu);
+  put(data, 0x2604, 0xa9be7bfdu);
+  put(data, 0x2610, 0xd65f03c0u);
+  return data;
+}
+
+bool accepts(Bytes data, bool verify = true, bool sbc = false) {
+  try { Elf(data).process(verify, false, sbc); }
+  catch (const std::runtime_error &) { return false; }
+  return true;
+}
+
+int verifyCli(std::string option, std::string path) {
+  char command[] = "audio-hal";
+  char *args[] = {command, option.data(), path.data()};
+  return run_patch_bt_audio_hal(3, args);
+}
+
+void testSbc(const std::string &source, const std::string &result, bool page, bool stripped) {
+  const auto reg = page ? 28u : 19u;
+  const auto stock = sbcFixture(page, stripped, reg);
+  auto aptx = stock;
+  Elf(aptx).process(false, true);
+  auto old = aptx;
+  put(old, page ? 0x1304 : 0x1308, Elf::LdacWords{0xd368be8a, 0x71000d5f,
+      page ? 0x540001e8u : 0x540001c8u, page ? 0x1400000cu : 0x1400000bu});
+  for (const auto &legacy : {aptx, old}) {
+    save(source, legacy);
+    assert(verifyCli("--is-patched", source) == 0);
+    assert(!accepts(legacy) && !accepts(legacy, true, true));
+  }
+  // 別途アセンブルした全命令を比較し、期待値に生成側のエンコーダーを使わない。
+  SbcValidator validator{
+      0xb9400a68, 0x52958889, 0x6b09011f, 0x54000080, 0x52977009, 0x6b09011f, 0x54000a41,
+      0x39403268, 0x51000508, 0x71000d1f, 0x540009c8, 0x39403668, 0x51001108, 0x7100311f,
+      0x54000948, 0x7200051f, 0x54000901, 0x39403a68, 0x7100111f, 0x54000060, 0x7100211f,
+      0x54000861, 0x39403e68, 0x7100051f, 0x54000808, 0x39404268, 0x51004108, 0x7100411f,
+      0x54000788, 0x7200091f, 0x54000741, 0x2942a668, 0x7100091f, 0x540006eb, 0x6b09011f,
+      0x540006ac, 0x7103e93f, 0x5400066c, 0x14000030};
+  for (auto i : {0, 7, 11, 17, 22, 25, 31}) validator[i] += (reg - 19) << 5;
+  constexpr SbcCapHelper helper{
+      0xd102c3ff, 0xa90a7bfd, 0x10000369, 0x9100212a, 0xa9002be9, 0xf9000bea,
+      0x91001149, 0xa901a7ea, 0xf90017e9, 0x9100112a, 0xa9032be9, 0xf90023ea,
+      0x91000949, 0xa904a7ea, 0xf9002fe9, 0x9100092a, 0xa9062be9, 0xf9003bea,
+      0x91000d49, 0xa907a7ea, 0xf90047e9, 0x52800049, 0x52801f4a, 0x29122be9,
+      0x910003e1, 0x97ffff5f, 0xa94a7bfd, 0x9102c3ff, 0xd65f03c0, 44100, 48000,
+      0x01030204, 0x100c0804, 0x00010408, 0x00201810, 0};
+  auto expected = old;
+  put(expected, 0x1aac, validator);
+  put(expected, 0x228c, 0x94000165u);
+  put(expected, 0x2820, helper);
+  put(expected, 120 + offsetof(Segment, filesz), Address{0x18b0});
+  put(expected, 120 + offsetof(Segment, memsz), Address{0x18b0});
+  for (const auto &input : {stock, aptx, old, expected}) {
+    save(source, input);
+    patchFile(source.c_str(), result.c_str());
+    assert(readFile(source.c_str()) == input && readFile(result.c_str()) == expected);
+    for (auto option : {"--verify-only", "--is-patched", "--verify-sbc"})
+      assert(verifyCli(option, result) == 0);
+  }
+
+  // 検証関数と呼び出し命令、ヘルパー内の分岐、定数、末尾のゼロを独立に壊す。
+  auto reject = [&](const Bytes &bad) {
+    assert(!accepts(bad) && !accepts(bad, true, true) && !accepts(bad, false));
+  };
+  for (const auto &[begin, count] : {std::pair{0x1aac, 39}, {0x228c, 1}, {0x2820, 36}}) {
+    for (int i = 0; i < count; ++i) {
+      for (int bit = 0; bit < 32; ++bit) {
+        auto bad = expected;
+        bad[begin + i * 4 + bit / 8] ^= 1u << (bit % 8);
+        reject(bad);
+      }
+    }
+  }
+  for (auto at : {0x360, 0x378, 0x1a28, 0x1a34, 0x1a38, 0x1c04, 0x1c08, 0x1c20, 0x227c,
+                  0x2284, page ? 0x2294 : 0x2290, 0x2600}) {
+    auto bad = expected;
+    put(bad, at, 0u);
+    reject(bad);
+  }
+  auto damagedLdac = expected;
+  damagedLdac[page ? 0x1304 : 0x1308] ^= 1;
+  reject(damagedLdac);
+  for (Address size : {0x1820, 0x1824, 0x18ac, 0x18b4}) {
+    auto partial = expected;
+    put(partial, 120 + offsetof(Segment, filesz), size);
+    put(partial, 120 + offsetof(Segment, memsz), size);
+    reject(partial);
+  }
+  auto partial = old;
+  put(partial, 0x1aac, validator);
+  reject(partial);
+  partial[0x1aac] ^= 1;
+  reject(partial);
+  auto wrongCopy = expected;
+  put(wrongCopy, 0x2884, 0x97ffff60u);
+  reject(wrongCopy);
+  put(wrongCopy, 0x2884, 0x80000000u | Elf::branch(0x5884, 0x4a00));
+  reject(wrongCopy);
+
+  // 未知の純正レイアウトでは、SBC の片側だけを書き換えない。
+  auto skip = [&](Bytes data) {
+    put(data, 0x348, Symbol{});
+    auto onlyAptx = data;
+    Elf(onlyAptx).process(false, true);
+    Elf(data).process(false);
+    assert(data == onlyAptx && accepts(data) && !accepts(data, true, true));
+  };
+  for (auto at : {0x360, 0x378, 0x1a28, 0x1a34, 0x1a38, 0x1ab0, 0x1ab4, 0x1abc, 0x1ac0,
+                  0x1ac4, 0x1ac8, 0x1acc, 0x1ad0, 0x1c00, 0x1c04, 0x1c08, 0x1c20, 0x1c50,
+                  0x227c, 0x2284, 0x228c, page ? 0x2294 : 0x2290}) {
+    auto unknown = stock;
+    put(unknown, at, 0u);
+    skip(unknown);
+  }
+  auto mismatch = stock;
+  putAddress(mismatch, 0x5280, 1, stripped ? 0x7c078 : 0x1a08, page);
+  skip(mismatch);
+  auto duplicate = stock;
+  putCopy(duplicate, 0x5300, page, stripped ? 0x7c070 : 0x1a00);
+  skip(duplicate);
+  // 別の能力を参照する呼び出しは、旧版からの更新後も元のまま残る。
+  auto other = stock;
+  putCopy(other, 0x5300, !page, 0x1b00);
+  Elf(other).process(false);
+  assert(accepts(other, true, true) && Elf(other).code(0x5300) == 0x940000c0);
+  auto canary = stock;
+  put(canary, 0x1c08, 0xf94016a8u);
+  Elf(canary).process(false);
+  assert(accepts(canary, true, true));
+  auto indirect = stock;
+  put(indirect, 0x2600, std::array<uint32_t, 4>{0x90000010, 0xf9400211, 0x91000210, 0xd61f0220});
+  assert(Elf(indirect).process(false) == 0x5600);
+  assert(Elf(indirect).process(true, false, true) == 0x5600);
+  indirect[0x260c] ^= 1;
+  reject(indirect);
+  // 39 語ちょうどのときも最後の b が成功位置を指す。1 語不足なら変更しない。
+  for (unsigned count : {38, 39}) {
+    auto narrow = sbcFixture(page, stripped, 23);
+    const auto ok = 0x1aac + count * 4;
+    put(narrow, ok - 4, 0x5400006bu);
+    put(narrow, ok, std::array<uint32_t, 4>{0x52800020, 0x14000002, 0x2a1f03e0, 0xd65f03c0});
+    if (count == 38) skip(narrow);
+    else {
+      Elf(narrow).process(false);
+      assert(accepts(narrow, true, true) && Elf(narrow).code(0x4aac + 38 * 4) == 0x14000001);
+    }
+  }
+  auto outside = stock;
+  put(outside, 0x2200, 0xd65f03c0u);
+  skip(outside);
+  for (unsigned name : {256, 320}) {
+    auto ambiguous = stock;
+    put(ambiguous, 0x390, Symbol{name, 0x12, 0, 1, 0x4750, 8});
+    if (!stripped) put(ambiguous, 0x240 + offsetof(Section, size), Address{168});
+    put(ambiguous, 0x62c, 2u);
+    put(ambiguous, 0x630, 1u);
+    skip(ambiguous);
+  }
+  // 旧版の末尾から先も、ページ境界、他のマッピング、使用済みバイトを越えない。
+  for (auto input : {stock, old}) {
+    input[0x28af] = 1;
+    reject(input);
+  }
+  for (const auto &input : {stock, old, expected}) {
+    for (bool memory : {false, true}) {
+      auto overlap = input;
+      put(overlap, 232, Segment{1, 4, memory ? 0x2900u : 0x28a8u, memory ? 0x58a8u : 0x6900u, 0, 8, 8, 4096});
+      put(overlap, offsetof(Header, phnum), uint16_t{4});
+      reject(overlap);
+    }
+    if (!stripped) {
+      auto overlap = input;
+      put(overlap, 0x2c0 + offsetof(Section, size), Address{0x1824});
+      reject(overlap);
+    }
+  }
+  auto boundary = stock;
+  boundary.resize(0x3100);
+  put(boundary, 120, Segment{1, 5, 0x1000, 0x4000, 0, 0x1f60, 0x1f60, 4096});
+  reject(boundary);
+}
+
 void testWriteAll() {
   const Bytes data{0, 1, 2, 0xff};
   assert(!writeAll(-1, data));
@@ -161,7 +414,10 @@ int main() {
   assert(mkdtemp(temp));
   std::string source = std::string(temp) + "/stock", result = std::string(temp) + "/patched";
   for (bool page : {false, true})
-    for (bool stripped : {false, true}) testLdac(source, result, page, stripped);
+    for (bool stripped : {false, true}) {
+      testLdac(source, result, page, stripped);
+      testSbc(source, result, page, stripped);
+    }
   for (const auto layout : {Layout::JumpTable, Layout::WithoutSsc, Layout::WithSsc}) {
     for (bool stripped : {false, true}) {
       const auto data = fixture(layout, stripped);

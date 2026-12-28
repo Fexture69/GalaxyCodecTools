@@ -12,6 +12,27 @@ import kotlin.concurrent.thread
 
 internal data class RootResult(val success: Boolean, val output: String, val rootDenied: Boolean = false)
 
+private const val BT_NOT_RUNNING_MARKER = "GCT_BT_NOT_RUNNING"
+
+internal data class BluetoothRestartResult(
+    val success: Boolean,
+    val notRunning: Boolean = false,
+    val rootDenied: Boolean = false,
+    val output: String = "",
+) {
+    companion object {
+        fun from(result: RootResult): BluetoothRestartResult {
+            val notRunning = result.output.lineSequence().any { it.trim() == BT_NOT_RUNNING_MARKER }
+            return BluetoothRestartResult(
+                success = result.success && !notRunning,
+                notRunning = notRunning,
+                rootDenied = result.rootDenied,
+                output = result.output,
+            )
+        }
+    }
+}
+
 internal data class QhsToggleResult(
     val success: Boolean,
     val incompatibleNvm: Boolean = false,
@@ -167,6 +188,19 @@ internal object CompanionModuleInstaller {
     }
 
     fun rebootDevice(): RootResult = runRoot("svc power reboot || reboot", 30)
+
+    fun restartBluetooth(): BluetoothRestartResult {
+        // Bluetooth が有効なら、終了したプロセスの再起動は Android に任せる。
+        val command = $$"""
+            pids=$(pidof com.android.bluetooth 2>/dev/null || true)
+            if [ -z "$pids" ]; then
+                echo "$$BT_NOT_RUNNING_MARKER"
+                exit 0
+            fi
+            kill $pids 2>/dev/null || killall com.android.bluetooth 2>/dev/null || exit 1
+        """.trimIndent()
+        return BluetoothRestartResult.from(runRoot(command, timeoutSeconds = 15))
+    }
 
     private fun installCommand(zip: File): String {
         val source = zip.absolutePath.replace("'", "'\\''")

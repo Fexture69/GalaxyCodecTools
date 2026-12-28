@@ -30,6 +30,7 @@ internal data class CodecSettings(
     val leAudioMode: LeAudioMode = LeAudioMode.AUTO,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
+    val sbcXqOffloadSupported: Boolean = false,
     val hfpLc3Swb: Boolean = false,
     val hfpAptxVoice: Boolean = false,
     val leAudioAuracastHighQuality: Boolean = false,
@@ -38,6 +39,9 @@ internal data class CodecSettings(
     val disableBluetoothMic: Boolean = false,
 ) {
     val sbcXqActive get() = masterEnabled && sbcXqMode != SbcXqMode.OFF
+    // Samsung の ADSP はモノラル以外を Joint Stereo に固定するため、Dual Channel は使えない。
+    val sbcXqHardwareOffload get() = false
+    val sbcXqSoftwareOnly get() = sbcXqActive
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
@@ -163,8 +167,8 @@ internal object CodecPolicy {
         if (!lhdcv5Supported && codecIndex in 7..9) return null
         if (!settings.masterEnabled) return null
         return when (codecIndex) {
-            // 純正のオフロード HAL は SBC の Dual Channel を受け付けない。
-            0 -> if (settings.sbcXqActive) false else null
+            // XQ がオフなら標準 SBC の経路選択を維持する。
+            0 -> if (settings.sbcXqSoftwareOnly) false else null
             6, 7, 9 -> false
             1 -> settings.offloadAac
             3 -> settings.unlockAptxHd && settings.offloadAptxHd
@@ -183,7 +187,7 @@ internal object CodecPolicy {
         if (!s.masterEnabled) return original
         // 切り替え中に古いアクティブ設定が残っていても、未知の ID はオフロードしない。
         if (id == CODEC_UNKNOWN) return false
-        if (activeIndex == null && id == CODEC_SBC && s.sbcXqActive) return false
+        if (activeIndex == null && id == CODEC_SBC && s.sbcXqSoftwareOnly) return false
         if (id == CODEC_APTX_ADAPTIVE) return isOffloadAllowedForCodecIndex(s, 5) == true
         if (activeIndex != null) isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported)?.let { return it }
         return original || when (id) {
@@ -221,7 +225,7 @@ internal object CodecPolicy {
     // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
     fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {
         if (!s.masterEnabled || type !in stock || (!s.lhdcv5Supported && type in 7..9)) return null
-        if (type == 0 && s.sbcXqActive) return -1
+        if (type == 0 && s.sbcXqSoftwareOnly) return -1
         // 純正配列に送信番号 10 が含まれても、ソフトウェア専用のため登録しない。
         if (type == 10) return if (s.unlockAptxLl && original != -1) -1 else null
         return priority(s, type, original).takeIf {

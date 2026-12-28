@@ -96,6 +96,7 @@ class DiagnosticReportBuilderTest {
             "com.android.bluetooth" to "14", "com.android.settings" to "14")
         val settings = CodecSettings(preset = PriorityPreset.CUSTOM, custom = mapOf(4 to 100))
         val snapshot = Snapshot(pid = 42, updatedAt = 100, hookReady = true, snapdragonSupported = true,
+            moduleVersionCode = 11,
             nativeStatus = "state=partial;scan_mask=0x3;rva_sup=0x100;opus_hits=2;peer=$mac",
             hooks = "codec.init", missingHooks = "codec.cleanup", properties = "radio=$mac",
             prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
@@ -104,6 +105,7 @@ class DiagnosticReportBuilderTest {
         val logs = List(400) { "event=$it $mac" }
         val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
         for (field in listOf("Galaxy Codec Tools 0.3.0 (12)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
+            "moduleVersionCode=11",
             "Model=SM-S928", "One UI=6.1", "Fingerprint=<MAC>", "com.android.bluetooth=14", "com.android.settings=14",
             "masterEnabled=true", "lowLatencyMode=false", "unlockAptxAdaptive=false", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
             "state=partial", "scan_mask=0x3", "rva_sup=0x100", "opus_hits=2", "peer=<MAC>", "radio=<MAC>",

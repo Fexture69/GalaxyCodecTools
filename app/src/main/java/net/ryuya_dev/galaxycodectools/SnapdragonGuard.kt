@@ -36,6 +36,7 @@ internal object SnapdragonGuard {
     const val COMPANION_STATE = "debug.galaxycodectools.aptx_ad_hal_state"
     const val COMPANION_VERSION = "debug.galaxycodectools.aptx_ad_hal_ver"
     const val COMPANION_PROC = "debug.galaxycodectools.aptx_ad_hal_proc"
+    const val SBC_XQ_HAL = "debug.galaxycodectools.sbc_xq_hal"
     const val APM_FAST_SWITCH = "debug.galaxycodectools.apm_fast_switch"
     const val APM_FAST_SWITCH_STATE = "debug.galaxycodectools.apm_fast_switch_state"
     const val APM_FAST_SWITCH_PROC = "debug.galaxycodectools.apm_fast_switch_proc"
@@ -71,6 +72,9 @@ internal object SnapdragonGuard {
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
 
+    fun sbcXqOffloadCompanionActive(props: Map<String, String> = properties()) =
+        aptxAdaptiveCompanionActive(props) && props[SBC_XQ_HAL] == "1"
+
     fun apmFastSwitchActive(props: Map<String, String> = properties()) = props[APM_FAST_SWITCH] == "1"
 
     fun companionActive(props: Map<String, String>) =
@@ -104,7 +108,7 @@ internal object SnapdragonGuard {
 
     // 削除・復帰後も以前の報告が残るため、Companion の各機能は空欄も含めて現在値を使う。
     private val liveKeys = setOf(
-        COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
+        COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC, SBC_XQ_HAL,
         APM_FAST_SWITCH, APM_FAST_SWITCH_STATE, APM_FAST_SWITCH_PROC,
         QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE,
     )

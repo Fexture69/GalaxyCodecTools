@@ -11,20 +11,37 @@ constexpr Info peer{6, 0, 0, 0x3f, 0xff, 2, 64};
 constexpr Info selected{6, 0, 0, 0x21, 0x15, 2, 35};
 
 void checkModes() {
-  for (auto mode : {Mode::Auto, Mode::Max3m, Mode::Xq551, Mode::Xq452}) {
-    for (auto rate : {0x20, 0x10}) {
-      auto input = selected;
-      input[3] = rate | 1;
-      const auto maxBp = mode == Mode::Xq452 ? 38 : mode == Mode::Xq551 ? 47 : rate == 0x20 ? 53 : 51;
-      for (auto peerMax : {38, 41, 47, 51, 53, 64}) {
-        auto caps = peer;
-        caps[6] = peerMax;
-        const auto result = computeSbcXqConfig(mode, caps.data(), input.data(), false);
+  struct Limits {
+    Mode mode;
+    uint32_t hz;
+    int softwareBp, offloadBp;
+  };
+  constexpr Limits limits[]{
+      {Mode::Auto, 44100, 53, 49},  {Mode::Auto, 48000, 51, 45},
+      {Mode::Max3m, 44100, 53, 49}, {Mode::Max3m, 48000, 51, 45},
+      {Mode::Xq551, 44100, 47, 47}, {Mode::Xq551, 48000, 47, 45},
+      {Mode::Xq452, 44100, 38, 38}, {Mode::Xq452, 48000, 38, 38},
+  };
+  for (auto [mode, hz, softwareBp, offloadBp] : limits) {
+    const auto rate = hz == 44100 ? 0x20 : 0x10;
+    auto input = selected;
+    input[3] = rate | 1;
+    for (auto peerMax : {38, 41, 45, 47, 49, 51, 53, 64}) {
+      auto caps = peer;
+      caps[6] = peerMax;
+      for (bool offload : {false, true}) {
+        const auto result = computeSbcXqConfig(mode, caps.data(), input.data(), false, offload);
         auto expected = input;
         expected[3] = rate | 4;
-        expected[6] = std::min(maxBp, peerMax);
+        expected[6] = std::min(offload ? offloadBp : softwareBp, peerMax);
         assert(result.applied && result.outResult == expected && result.targetBp == expected[6]);
-        assert(result.sampleRateHz == (rate == 0x20 ? 44100 : 48000));
+        assert(result.sampleRateHz == hz);
+        if (offload) {
+          assert(12 + 4 * result.targetBp <= 211);
+          assert(sbcDualChannelBitrateKbps(hz, 8, 16, result.targetBp) <= 584);
+        } else {
+          assert(computeSbcXqConfig(mode, caps.data(), input.data(), false).outResult == expected);
+        }
       }
     }
   }
@@ -84,8 +101,18 @@ void checkMtu() {
 }
 
 void checkHalAdjustment() {
+  constexpr auto full = computeSbcXqHalAdjustment(Mode::Auto, 44100, 2, 53, 879);
+  static_assert(full.halEncodedBitrate(0) == 574);
+  static_assert(full.halEncodedBitrate(328) == 574);
+  static_assert(full.halEncodedBitrate(618) == 574);
+  static_assert(full.halEncodedBitrate(9999) == 574);
+  static_assert(full.halEncodedBitrate(10000) == 574000);
+  static_assert(full.halEncodedBitrate(328000) == 574000);
+
   for (int hz : {44100, 48000}) {
     const int cap = hz == 44100 ? 53 : 51;
+    const int offloadCap = hz == 44100 ? 49 : 45;
+    const int kbps = hz == 44100 ? 574 : 576;
     for (int minBp : {2, 35, cap}) {
       for (int mtu : {663, 767}) {
         const auto result = computeSbcXqHalAdjustment(Mode::Auto, hz, minBp, cap, mtu);
@@ -95,27 +122,47 @@ void checkHalAdjustment() {
       }
       for (int mtu : {0, 768, 879, 999, 1005}) {
         const auto result = computeSbcXqHalAdjustment(Mode::Auto, hz, minBp, cap, mtu);
-        assert(!result.changed && result.minBp == minBp && result.maxBp == cap);
-        assert(result.bitrateKbps == (hz == 44100 ? 618 : 648));
-        assert(result.bitrateBps() == (hz == 44100 ? 618000 : 648000));
+        assert(result.changed && result.minBp == std::min(minBp, offloadCap) && result.maxBp == offloadCap);
+        assert(result.bitrateKbps == kbps && result.bitrateBps() == kbps * 1000);
+        assert(result.halEncodedBitrate(328) == kbps && result.halEncodedBitrate(328000) == kbps * 1000);
+        const auto again = computeSbcXqHalAdjustment(Mode::Auto, hz, result.minBp, result.maxBp, mtu);
+        assert(!again.changed && again.minBp == result.minBp && again.maxBp == offloadCap);
+        assert(again.bitrateKbps == kbps);
       }
     }
+    const auto highMin = computeSbcXqHalAdjustment(Mode::Max3m, hz, offloadCap + 1, cap, 879);
+    assert(highMin.changed && highMin.minBp == offloadCap && highMin.maxBp == offloadCap);
   }
   const auto limited = computeSbcXqHalAdjustment(Mode::Auto, 44100, 40, 53, 663);
   assert(limited.minBp == 40 && limited.maxBp == 40);
   const auto fixed = computeSbcXqHalAdjustment(Mode::Max3m, 44100, 53, 53, 663);
-  assert(!fixed.changed && fixed.minBp == 53 && fixed.maxBp == 53);
+  assert(fixed.changed && fixed.minBp == 49 && fixed.maxBp == 49);
+  const auto stable = computeSbcXqHalAdjustment(Mode::Xq551, 48000, 2, 47, 879);
+  assert(stable.changed && stable.maxBp == 45 && stable.bitrateKbps == 576);
 }
 
 void checkRejections() {
-  assert(!shouldSbcXqFallbackOnAvdtRej(0x00));
-  assert(!shouldSbcXqFallbackOnAvdtRej(0x31));
-  for (int err : {0x29, 0xc1, 0xc6, 0xe0}) assert(shouldSbcXqFallbackOnAvdtRej(err));
+  for (int sig : {3, 9}) {
+    // EarFun Air Pro 4 が Media Transport の競合時に返した拒否。
+    assert(!shouldSbcXqFallbackOnAvdtRej(0x81, 0x01, sig));
+    assert(!shouldSbcXqFallbackOnAvdtRej(0x13, 0x01, sig));
+    for (int err : {0x00, 0x13, 0x31}) assert(!shouldSbcXqFallbackOnAvdtRej(err, 0x07, sig));
+    for (int err : {0x29, 0x81, 0xe0}) assert(shouldSbcXqFallbackOnAvdtRej(err, 0x07, sig));
+    for (int err = 0xc1; err <= 0xce; ++err) {
+      for (int param : {0x00, 0x01, 0x07}) assert(shouldSbcXqFallbackOnAvdtRej(err, param, sig));
+    }
+    for (int err : {0x29, 0xc0, 0xcf}) assert(!shouldSbcXqFallbackOnAvdtRej(err, 0x00, sig));
+  }
+  for (int sig : {6, 7}) {
+    assert(!shouldSbcXqFallbackOnAvdtRej(0x29, 0x07, sig));
+    assert(!shouldSbcXqFallbackOnAvdtRej(0xc1, 0x00, sig));
+  }
 }
 
 void checkBitrates() {
-  for (auto [hz, bp, kbps] : {std::array{44100, 38, 453}, {44100, 47, 552}, {44100, 53, 618},
-                              {48000, 38, 492}, {48000, 47, 600}, {48000, 51, 648}}) {
+  for (auto [hz, bp, kbps] : {std::array{44100, 38, 453}, {44100, 47, 552}, {44100, 49, 574},
+                              {44100, 50, 585}, {44100, 53, 618}, {48000, 38, 492}, {48000, 45, 576},
+                              {48000, 46, 588}, {48000, 47, 600}, {48000, 51, 648}}) {
     assert(sbcDualChannelBitrateKbps(hz, 8, 16, bp) == kbps);
     const auto hal = computeSbcXqHalAdjustment(Mode::Max3m, hz, 2, bp, 0);
     assert(hal.bitrateBps() == hal.bitrateKbps * 1000);

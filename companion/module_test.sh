@@ -31,6 +31,8 @@ case "$command" in
     audio-hal)
         if [ "$1" = --verify-only ]; then
             grep -q '^patched:' "$2"
+        elif [ "$1" = --verify-sbc ]; then
+            grep -q '^patched:[0-9]' "$2"
         elif [ "$1" = --is-patched ]; then
             grep -Eq '^(old|patched):' "$2"
         else
@@ -168,6 +170,7 @@ run_module() {
 check_state() {
     [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal")" = "$1" ]
     [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_state")" = "$2" ]
+    [ "$(cat "$props.debug.galaxycodectools.sbc_xq_hal")" = "${3:-$1}" ]
 }
 
 hash="$MODPATH/stock.sha256"
@@ -218,6 +221,16 @@ grep -q 'vendor build changed (vendor1 -> vendor2)' "$root/adb/galaxy_codec_tool
 run_module service
 check_state 0 patch_failed
 [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = none ]
+
+# SBC 非対応の場合は、起動時もマウント後も以前の成功値を残さない。
+echo stock:unknown > "$stock"
+resetprop debug.galaxycodectools.sbc_xq_hal 1
+run_module post-fs-data
+check_state 1 pending_mount 0
+cp "$target" "$stock"
+resetprop debug.galaxycodectools.sbc_xq_hal 1
+run_module service
+check_state 1 active 0
 
 # 次回起動で純正 HAL が見えれば再生成し、以後の更新にも追随する。
 echo stock:2 > "$stock"

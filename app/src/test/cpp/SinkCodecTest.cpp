@@ -1715,17 +1715,17 @@ struct SbcHalClient {
   }
 };
 
-void checkSbcHalUpdate(Info hal) {
+void checkSbcHalUpdate(Info hal, int oldRate, int fullRate, int limitedRate) {
   SbcHalClient client;
   SbcHalClient::Config config{};
   std::memcpy(config.data() + 2, hal, 0x2c);
   config[0x68 / 4] = 1;
-  config[0x0c / 4] = 328000;
+  config[0x0c / 4] = oldRate;
   auto &mtu = config[0x10 / 4], &minBp = config[0x2c / 4];
-  const auto update = [&](int low, int high, int rateBps, bool success = true) {
+  const auto update = [&](int low, int high, int expectedRate, bool success = true) {
     const auto before = config;
     client.expected = config;
-    client.expected[0x0c / 4] = rateBps;
+    client.expected[0x0c / 4] = expectedRate;
     client.expected[0x2c / 4] = low;
     client.expected[0x30 / 4] = high;
     client.success = success;
@@ -1737,34 +1737,34 @@ void checkSbcHalUpdate(Info hal) {
   for (int offset : {0x68, 8, 0x60, 0x24, 0x25, 0x26}) {
     auto &value = reinterpret_cast<uint8_t *>(config.data())[offset];
     value ^= 1;
-    update(2, 53, 328000);
+    update(2, 53, oldRate);
     value ^= 1;
   }
   sbcXqAutoFallback = true;
-  update(2, 53, 328000);
+  update(2, 53, oldRate);
   sbcXqAutoFallback = false;
   masterEnabled = false;
-  update(2, 53, 328000);
+  update(2, 53, oldRate);
   masterEnabled = true;
   assert(sbcXqHalHits == hits);
 
   for (int actualMtu : {879, 999, 1005}) {
     mtu = actualMtu;
-    update(2, 53, 618000);
-    assert(sbcXqHalMtu == actualMtu && sbcXqHalBp == 53 && sbcXqKbps == 618);
+    update(2, 49, fullRate);
+    assert(sbcXqHalMtu == actualMtu && sbcXqHalBp == 49 && sbcXqKbps == 574);
   }
   mtu = 663;
-  update(2, 38, 453000);
+  update(2, 38, limitedRate);
   minBp = 53;
   const auto failures = halUpdateConfig.failures.load();
-  update(38, 38, 453000, false);
+  update(38, 38, limitedRate, false);
   assert(sbcXqHalHits == hits + 5 && sbcXqHalMtu == 663 && sbcXqHalBp == 38 && sbcXqKbps == 453);
   assert(halUpdateConfig.failures == failures + 1);
   const auto startFailures = halStartSession.failures.load();
   assert(halClientStartSessionHook(nullptr) == -16 && halStartSession.failures == startFailures);
   assert(halClientStartSessionHook(&client) == -22 && halStartSession.failures == startFailures + 1);
   const auto events = nativeEvents.read();
-  for (auto key : {"SBC_XQ_HAL hz=44100 mtu=879 bp=53->53 kbps=618", "HAL_UPD_CFG ok=0", "HAL_START_SES rc=-22"})
+  for (auto key : {"SBC_XQ_HAL hz=44100 mtu=879 bp=53->49 kbps=574", "HAL_UPD_CFG ok=0", "HAL_START_SES rc=-22"})
     assert(std::strstr(events.data(), key));
 }
 
@@ -1818,6 +1818,9 @@ void checkSbcXqHooks() {
   const auto configure = [](int mode) {
     Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq(nullptr, nullptr, mode);
   };
+  const auto setOffload = [](bool offload) {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXqOffload(nullptr, nullptr, offload);
+  };
   configure(0);
   assert(!installations);
   // 一部の候補が競合、または未検出でも本体を巻き戻さない。
@@ -1853,17 +1856,29 @@ void checkSbcXqHooks() {
   assert(!negotiate() && result[3] == 0x21 && !sbcXqHits);
   self[0x1dc] = 1;
   const auto encoder = originalSbcEncoderInit.exchange(nullptr);
+  const auto converter = originalHalConfig.exchange(nullptr);
   assert(!negotiate() && result[3] == 0x21 && !sbcXqHits);
   readStatus();
   assert(status.find("sbc_xq_ready=1;sbc_xq_sw_ready=0") != status.npos);
   assert(status.find("sbc_xq_mode=0") != status.npos);
-  originalSbcEncoderInit = encoder;
+  originalHalConfig = converter;
+  readStatus();
+  assert(status.find("sbc_xq_sw_ready=0;sbc_xq_hal_ready=1;sbc_xq_mode=1") != status.npos);
   configStatus = 0xc2;
   assert(negotiate() == 0xc2 && result[3] == 0x21 && !sbcXqHits);
   configStatus = 0;
   ota[2] = 2;
   assert(!negotiate() && result[3] == 0x24 && result[6] == 53 && !ota[3] && !ota[6]);
   ota[2] = 0;
+  setOffload(true);
+  assert(!sbcXqNegotiatedBp && !sbcXqPeerDual && !sbcXqKbps);
+  assert(!negotiate() && result[6] == 49 && ota[6] == 49 && sbcXqKbps == 574);
+  setOffload(true);
+  assert(sbcXqNegotiatedBp == 49 && sbcXqKbps == 574);
+  readStatus();
+  assert(status.find("sbc_xq_offload=1;") != status.npos);
+  setOffload(false);
+  assert(!sbcXqNegotiatedBp && !sbcXqPeerDual && !sbcXqKbps);
   assert(!negotiate() && ota[3] == 0x24 && ota[6] == 53 && sbcXqNegotiatedBp == 53);
   assert(!ota[4] && !ota[5] && sbcXqPeerDual && sbcXqKbps == 618);
 
@@ -1893,31 +1908,40 @@ void checkSbcXqHooks() {
   hal[0x1e] = 8;
   assert(convert() && fields[10] == 38 && sbcXqHalHits == 1 && sbcXqKbps == 453);
   assert(hal[0x1c] == 3 && hal[0x1d] == 16 && hal[0x1e] == 8 && hal[0x1f] == 1);
+  originalSbcEncoderInit = encoder;
   readStatus();
   const auto persistent = status.substr(0, status.find(";rva_offload_rsp="));
   for (const auto *field : {"sbc_xq_ready=1", "sbc_xq_sw_ready=1", "sbc_xq_hal_ready=1", "sbc_xq_mode=1",
-       "sbc_xq_hal_bp=38", "sbc_xq_hal_mtu=663", "sbc_xq_kbps=453", "sbc_xq_reason=applied",
+       "sbc_xq_offload=0", "sbc_xq_hal_bp=38", "sbc_xq_hal_mtu=663", "sbc_xq_kbps=453", "sbc_xq_reason=applied",
        "rva_sbc_setcfg=0x100", "rva_sbc_enc_init=0x200"}) assert(persistent.find(field) != status.npos);
 
   adaptive.halClientUpdateAudioConfig = 0x10300;
   adaptive.halClientStartSession = 0x10400;
   adaptive.halAudioTagOff = 0x64;
-  configure(1);
+  // 探索結果に後から追加した入口は次回の登録処理で拾う。
+  attemptPlaybackHooks();
   assert(installations == 4 && originalStartSession.load() && !originalUpdateConfig.load());
   fields[9] = fields[10] = 53;
   assert(convert() && fields[9] == 38 && fields[10] == 38);
   // 更新側の構成を識別できる場合は、変換時の仮 MTU では変更しない。
   adaptive.halAudioTagOff = 0x68;
-  configure(1);
+  attemptPlaybackHooks();
   configure(1);
   assert(installations == 5 && originalUpdateConfig.load());
   fields[9] = 2;
   fields[10] = 53;
   assert(convert() && fields[10] == 53 && sbcXqHalHits == 2);
-  checkSbcHalUpdate(hal);
+  originalSbcEncoderInit = nullptr;
+  // 交渉時にオフロードを想定していなくても、HAL には ADSP の上限内の値だけを渡す。
+  checkSbcHalUpdate(hal, 328, 574, 453);
+  checkSbcHalUpdate(hal, 328000, 574000, 453000);
   originalHalConfig = nullptr;
   readStatus();
-  assert(status.find("sbc_xq_hal_ready=1") != status.npos);
+  assert(status.find("sbc_xq_sw_ready=0;sbc_xq_hal_ready=1;sbc_xq_mode=1") != status.npos);
+  originalSbcEncoderInit = encoder;
+  const auto update = originalUpdateConfig.exchange(nullptr);
+  assert(effectiveSbcXqMode() == SbcXqMode::Auto);
+  originalUpdateConfig = update;
 
   int16_t params[]{2, 3, 8, 2, 16, 0, 26, 328};
   sbcEncoderInitHook(params);
@@ -1926,7 +1950,7 @@ void checkSbcXqHooks() {
   sbcEncoderInitHook(params);
   assert(params[6] == 53 && params[7] == 618 && swCalls == 2 && sbcXqSwHits == 1 && sbcXqSwBp == 53);
   adjustSbcXqHal(hal);
-  assert(sbcXqHalBp == 38 && sbcXqKbps == 618);
+  assert(sbcXqHalBp == 38 && !sbcXqSwBp && sbcXqKbps == 453);
   assert(std::strstr(nativeEvents.read().data(), "SBC_XQ_SW"));
   peer[6] = 37;
   assert(!negotiate() && result[3] == 0x21 && !sbcXqNegotiatedBp && !sbcXqHalBp && !sbcXqSwBp);
@@ -1947,11 +1971,30 @@ void checkSbcXqHooks() {
     avdtMsgBldCfgHook(&end, result);
     assert(lastTxCodec == 0);
   };
-  const uint8_t unsupported[]{0x29, 7, 3, 4, 5}, busy[]{0x31, 7, 3, 4, 5}, noError[5]{};
+  const uint8_t unsupported[]{0x29, 7, 3, 4, 3}, sepInUse[]{0x13, 7, 3, 4, 3};
+  const uint8_t badState[]{0x31, 7, 3, 4, 9}, noError[]{0, 7, 3, 4, 3};
+  const uint8_t transportRej[]{0x81, 1, 3, 4, 3}, openRej[]{0x29, 7, 3, 4, 6};
   send();
   avdtSetconfigRejHook(nullptr, unsupported);
   assert(!sbcXqAutoFallback && !sbcXqPending);
   peer[6] = 53;
+  // Media Transport の競合後も、旧設定とソフトウェア設定の両方で交渉済みの値を維持する。
+  for (bool offload : {true, false}) {
+    setOffload(offload);
+    const int bp = offload ? 49 : 53;
+    assert(!negotiate() && result[3] == 0x24 && result[6] == bp);
+    send();
+    avdtSetconfigRejHook(nullptr, transportRej);
+    assert(!sbcXqPending && !sbcXqAutoFallback && !sbcXqRejHits);
+    send();
+    assert(!negotiate() && result[3] == 0x24 && result[6] == bp && sbcXqPending);
+    for (Info data : {Info(openRej), Info(nullptr)}) {
+      avdtSetconfigRejHook(nullptr, data);
+      assert(sbcXqPending && !sbcXqAutoFallback);
+    }
+    avdtSetconfigRspHook(nullptr, nullptr);
+    assert(!sbcXqPending && sbcXqNegotiatedBp == bp);
+  }
   assert(!negotiate() && !sbcXqPending);
   // 複数の周波数を含む能力広告は、新たな設定送信にも応答待ちの解除にもならない。
   result[3] = 0x34;
@@ -1967,12 +2010,13 @@ void checkSbcXqHooks() {
   assert(!negotiate() && !sbcXqPending);
   avdtSetconfigRejHook(nullptr, unsupported);
   assert(!sbcXqAutoFallback && sbcXqNegotiatedBp == 53);
-  for (Info data : {Info(busy), Info(noError), Info(nullptr)}) {
+  for (Info data : {Info(sepInUse), Info(badState), Info(noError)}) {
     send();
     assert(sbcXqPending);
     avdtSetconfigRejHook(nullptr, data);
     assert(!sbcXqPending && !sbcXqAutoFallback && !sbcXqRejHits && sbcXqNegotiatedBp == 53);
   }
+  assert(std::strstr(nativeEvents.read().data(), "AVDT_REJ err=13"));
   assert(std::strstr(nativeEvents.read().data(), "AVDT_REJ err=31"));
   send();
   result[3] = 0x21;
@@ -1981,6 +2025,7 @@ void checkSbcXqHooks() {
   send();
   avdtSetconfigRejHook(nullptr, unsupported);
   assert(sbcXqAutoFallback && sbcXqRejHits == 1 && !sbcXqNegotiatedBp);
+  assert(std::strstr(nativeEvents.read().data(), "SBC_XQ_REJ bp=53 err=29 param=07 sig=3"));
   assert(!negotiate() && result[3] == 0x21 && std::string_view(sbcXqReason.load()) == "auto_fallback");
   const auto disconnect = [] {
     Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(

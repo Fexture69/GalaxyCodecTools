@@ -19,8 +19,8 @@ class CodecCatalogTest {
         assertEquals(emptySet<String>(), names(Category.UNSUPPORTED))
         assertEquals(Category.entries.toSet(), CodecCatalog.categories)
         val sbc = a2dp.single { it.index == 0 }
-        assertEquals("328 / up to 617 (XQ)", sbc.bitrate)
-        assertTrue(sbc.specs { "最大 $it" }.startsWith("328 / 最大 617 (XQ) kbps"))
+        assertEquals("328 / up to 648 (XQ)", sbc.bitrate)
+        assertTrue(sbc.specs { "最大 $it" }.startsWith("328 / 最大 648 (XQ) kbps"))
         val lossless = entries.single { it.name == "aptX Lossless" }
         assertEquals(null, lossless.index)
         val ldac = entries.single { it.index == 4 }

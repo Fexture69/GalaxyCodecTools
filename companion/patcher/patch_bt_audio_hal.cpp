@@ -43,10 +43,14 @@ struct Symbol {
   Address value, size;
 };
 struct Dynamic { Address tag, value; };
-struct Validators { Address codec, aptx, ldac; };
+struct Validators { Address codec, aptx, ldac, sbc, caps; };
 constexpr unsigned tagOff = 0x48;
 using Trampoline = std::array<uint32_t, 8>;
-static_assert(sizeof(Trampoline) == 32);
+using SbcValidator = std::array<uint32_t, 39>;
+using SbcCapHelper = std::array<uint32_t, 36>;
+constexpr Address fullSize = sizeof(Trampoline) + sizeof(SbcCapHelper);
+constexpr unsigned copyIndex = 25;
+static_assert(sizeof(Trampoline) == 32 && sizeof(SbcValidator) == 156 && fullSize == 176);
 static_assert(sizeof(Header) == 64 && sizeof(Segment) == 56 && sizeof(Section) == 64 &&
               sizeof(Symbol) == 24);
 
@@ -109,7 +113,11 @@ struct Elf {
     check(table, count * sizeof(Symbol));
     check(strings, length);
     Validators found{};
-    bool ambiguousLdac = false;
+    // 任意機能の候補が複数ある場合は、その機能だけを除外する。
+    auto optional = [](Address &entry, Address value) {
+      if ((value & 3) || (entry && entry != value)) entry = UINT64_MAX;
+      else entry = value;
+    };
     for (Address i = 0; i < count; ++i) {
       auto sym = read<Symbol>(table + i * sizeof(Symbol));
       if (!sym.section || !sym.value || !sym.name || !(sym.info >> 4)) continue;
@@ -122,17 +130,20 @@ struct Elf {
       Address *entry = nullptr;
       if (text.find("IsOffloadCodecConfigurationValid") != text.npos) entry = &found.codec;
       else if (text.find("IsOffloadAptxConfigurationValid") != text.npos) entry = &found.aptx;
-      else if (text.find("IsOffloadLdacConfigurationValid") != text.npos) {
-        if ((sym.value & 3) || (found.ldac && found.ldac != sym.value)) ambiguousLdac = true;
-        found.ldac = sym.value;
+      else {
+        if (text.find("IsOffloadLdacConfigurationValid") != text.npos) optional(found.ldac, sym.value);
+        if ((sym.info & 15) != 2 || (sym.other & 3) == 1 || (sym.other & 3) == 2) continue;
+        if (text.find("IsOffloadSbcConfigurationValid") != text.npos) optional(found.sbc, sym.value);
+        if (text.find("GetA2dpOffloadCodecCapabilities") != text.npos) optional(found.caps, sym.value);
         continue;
-      } else continue;
+      }
       require(!(sym.value & 3) && (!*entry || *entry == sym.value),
               "検証関数のアドレスを一意に特定できません");
       *entry = sym.value;
     }
     require(found.codec, "対象シンボルがありません");
-    if (ambiguousLdac) found.ldac = 0;
+    for (auto entry : {&found.ldac, &found.sbc, &found.caps})
+      if (*entry == UINT64_MAX) *entry = 0;
     return found;
   }
 
@@ -186,9 +197,9 @@ struct Elf {
 
   uint32_t code(Address va) const { return read<uint32_t>(offset(va, 4, true)); }
 
-  static Address destination(Address pc, uint32_t imm, unsigned bits) {
+  static Address destination(Address pc, uint32_t imm, unsigned bits, unsigned scale = 4) {
     const uint32_t sign = 1u << (bits - 1);
-    const int64_t delta = (int64_t((imm & (2 * sign - 1)) ^ sign) - sign) * 4;
+    const int64_t delta = (int64_t((imm & (2 * sign - 1)) ^ sign) - sign) * scale;
     require(delta < 0 ? pc >= Address(-delta) : pc <= UINT64_MAX - Address(delta));
     return pc + delta;
   }
@@ -199,6 +210,8 @@ struct Elf {
   }
 
   static bool isBranch(uint32_t op) { return (op & 0xfc000000) == 0x14000000; }
+  static bool isCall(uint32_t op) { return (op & 0xfc000000) == 0x94000000; }
+  static uint32_t call(Address pc, Address target) { return branch(pc, target) | 0x80000000u; }
   static bool isCodecLoad(uint32_t op) { return (op & 0xfffffc00) == 0xb8410400; }
 
   Address functionBody(Address entry) const {
@@ -228,12 +241,16 @@ struct Elf {
     throw std::runtime_error("aptX のタグ読み出しが見つかりません");
   }
 
-  Address firstReturn(Address body, Address end) const {
+  Address firstReturn(Address body, Address end, bool capabilities = false) const {
+    const unsigned limit = capabilities ? 400 : 160;
     // 最初の ret で打ち切り、後続のログ処理や隣の関数を探索に含めない。
-    for (auto pc = body; pc - body < 160 * 4 && end - pc >= 4; pc += 4) {
+    for (auto pc = body; pc - body < limit * 4 && end - pc >= 4; pc += 4) {
       const auto op = code(pc);
       if (op == 0xd65f03c0) return pc;
-      if (pc != body && (op == 0xd503233f || op == 0xd503245f)) break;
+      if (pc != body && (op == 0xd503233f || op == 0xd503245f) &&
+          !(pc == body + 4 && code(body) == 0xd503245f && op == 0xd503233f)) break;
+      // 能力一覧の生成関数は大きく、復帰命令が探索範囲を越える場合がある。
+      if (capabilities && pc - body == (limit - 1) * 4) return pc + 4;
     }
     throw std::runtime_error("検証関数の復帰命令が見つかりません");
   }
@@ -254,9 +271,10 @@ struct Elf {
       if (pc == patch) continue;
       require(!isCodecLoad(op), "コーデック種別の読み出し位置が不正です");
       // 旧版が Opus の比較から末尾へ分岐している場合は二重に適用しない。
-      if (isBranch(op) && end >= sizeof(Trampoline))
-        require(destination(pc, op, 26) != end - sizeof(Trampoline),
-                "別の位置に既存のパッチがあります");
+      if (isBranch(op)) {
+        const auto distance = end - destination(pc, op, 26);
+        require(distance != sizeof(Trampoline) && distance != fullSize, "別の位置に既存のパッチがあります");
+      }
     }
     require(patch && (isCodecLoad(code(patch)) || isBranch(code(patch))),
             "セッション種別判定直後のコーデック種別読み出しが見つかりません");
@@ -298,25 +316,37 @@ struct Elf {
     return found;
   }
 
-  Address slack(size_t index, bool patched) const {
-    auto s = segments[index];
-    // 検証時も拡張前の境界に戻して、同じページ内の未使用領域かを調べる。
-    if (patched) {
-      require(s.filesz > sizeof(Trampoline) && s.filesz == s.memsz,
-              "拡張済みの実行セグメントが不正です");
-      s.filesz -= sizeof(Trampoline);
-      s.memsz = s.filesz;
-    }
-    const auto end = s.offset + s.filesz;
-    const auto start = (end + 3) & ~Address{3};
-    check(start, sizeof(Trampoline));
-    const auto size = start + sizeof(Trampoline) - s.offset;
-    require(s.memsz == s.filesz && size <= ((s.filesz + 4095) & ~Address{4095}) &&
-            s.va <= UINT64_MAX - size && ((s.va + s.filesz - 1) >> 12) == ((s.va + size - 1) >> 12),
-            "実行ページの余白が不足しています");
-    auto separate = [&](Address at, Address length) {
-      check(at, length);
-      require(!length || at >= start + sizeof(Trampoline) || at + length <= end, "余白が使用されています");
+  struct Slack {
+    Address start, va, existing;
+  };
+
+  Slack slack(size_t index, Address target, bool withSbc) const {
+    const auto &s = segments[index];
+    const auto end = s.va + s.filesz;
+    // 分岐先は全世代で同じ。拡張前の末尾に戻して、新たに使う領域だけゼロを要求する。
+    const Address existing = target ? end - target : 0;
+    require(s.memsz == s.filesz && s.filesz > existing &&
+            (!target || (target < end && (existing == sizeof(Trampoline) || existing == fullSize))),
+            "実行セグメントの拡張サイズが不正です");
+    const auto original = s.filesz - existing;
+    const auto firstFree = s.offset + original;
+    const auto start = (firstFree + 3) & ~Address{3};
+    const auto padding = start - firstFree;
+    const auto firstFreeVa = s.va + original;
+    const auto length = withSbc || existing == fullSize ? fullSize : sizeof(Trampoline);
+    check(start, length);
+    require((!existing || !padding) && firstFreeVa <= UINT64_MAX - length - padding);
+    const auto va = firstFreeVa + padding;
+    require(!(va & 3) && ((firstFreeVa - 1) >> 12) == ((va + length - 1) >> 12) &&
+            ((firstFree - 1) >> 12) == ((start + length - 1) >> 12),
+            "実行ページの余白が不足しているか整列していません");
+    auto separate = [&](Address at, Address size) {
+      check(at, size);
+      require(!size || at >= start + length || at + size <= firstFree, "余白が使用されています");
+    };
+    auto separateMemory = [&](Address at, Address size) {
+      require(!size || at >= va + length || (at <= firstFreeVa && size <= firstFreeVa - at),
+              "拡張先の仮想アドレスが使用されています");
     };
     separate(0, sizeof(Header));
     separate(header.phoff, header.phnum * sizeof(Segment));
@@ -325,20 +355,16 @@ struct Elf {
       if (i == index) continue;
       const auto &other = segments[i];
       separate(other.offset, other.filesz);
-      if (other.type == 1)
-        require(other.va >= s.va + size || other.va + other.memsz <= s.va + s.filesz);
+      separateMemory(other.va, other.memsz);
     }
     for (unsigned i = 0; i < header.shnum; ++i) {
-      auto sh = section(i);
+      const auto sh = section(i);
       if (sh.type != 8) separate(sh.offset, sh.size);
+      if (sh.flags & 2) separateMemory(sh.va, sh.size);
     }
-    if (patched) {
-      require(start == end, "既存の分岐先が整列していません");
-    } else {
-      require(std::all_of(bytes.begin() + start, bytes.begin() + start + sizeof(Trampoline),
-                          [](uint8_t b) { return !b; }), "余白がゼロではありません");
-    }
-    return start;
+    require(std::all_of(bytes.begin() + firstFree + existing, bytes.begin() + start + length,
+                        [](uint8_t b) { return !b; }), "余白がゼロではありません");
+    return {start, va, existing};
   }
 
   using LdacWords = std::array<uint32_t, 4>;
@@ -405,15 +431,263 @@ struct Elf {
     return found;
   }
 
-  void process(bool verifyOnly, bool aptxOnly = false) {
+  // 条件分岐の変位は命令の先頭から数えた符号付き 19 ビットの語数。
+  static uint32_t conditional(Address pc, Address target, unsigned condition) {
+    require(!(target & 3) && (target > pc ? target - pc < 0x100000 : pc - target <= 0x100000),
+            "条件分岐の範囲外です");
+    return 0x54000000u | (uint32_t((target - pc) >> 2) & 0x7ffffu) << 5 | condition;
+  }
+
+  static SbcValidator sbcValidator(Address site, unsigned base, Address ok) {
+    constexpr unsigned eq = 0, ne = 1, hi = 8, lt = 11, gt = 12;
+    const auto fail = ok + 8;
+    auto reject = [&](unsigned index, unsigned cond) { return conditional(site + index * 4, fail, cond); };
+    auto loadByte = [base](unsigned offset) { return 0x39400008u | (offset << 10) | (base << 5); };
+    auto mov = [](unsigned value) { return 0x52800009u | (value << 5); };
+    auto sub = [](unsigned value) { return 0x51000108u | (value << 10); };
+    auto cmp = [](unsigned value) { return 0x7100011fu | (value << 10); };
+    constexpr uint32_t compareRegisters = 0x6b09011f;
+    return {
+        0xb9400808u | (base << 5), mov(44100), compareRegisters, conditional(site + 12, site + 28, eq),
+        mov(48000), compareRegisters, reject(6, ne),
+        loadByte(12), sub(1), cmp(3), reject(10, hi),
+        loadByte(13), sub(4), cmp(12), reject(14, hi), 0x7200051f, reject(16, ne),
+        loadByte(14), cmp(4), conditional(site + 76, site + 88, eq), cmp(8), reject(21, ne),
+        loadByte(15), cmp(1), reject(24, hi),
+        loadByte(16), sub(16), cmp(16), reject(28, hi), 0x7200091f, reject(30, ne),
+        // ビットプールは符号付き 32 ビット。最小値と最大値の逆転も拒否する。
+        0x2942a408u | (base << 5), cmp(2), reject(33, lt), compareRegisters, reject(35, gt),
+        0x7103e93f, reject(37, gt), branch(site + 38 * 4, ok)};
+  }
+
+  static SbcCapHelper sbcCapHelper(Address va, Address copy) {
+    // x0 は呼び出し元のコピー先。スタック上に 6 個のベクタの先頭・末尾・容量末尾を並べる。
+    // 読み取り専用テーブルの各範囲を元のコピーコンストラクタに渡し、所有権は移さない。
+    return {
+        0xd102c3ff, 0xa90a7bfd, 0x10000369,
+        0x9100212a, 0xa9002be9, 0xf9000bea,
+        0x91001149, 0xa901a7ea, 0xf90017e9,
+        0x9100112a, 0xa9032be9, 0xf90023ea,
+        0x91000949, 0xa904a7ea, 0xf9002fe9,
+        0x9100092a, 0xa9062be9, 0xf9003bea,
+        0x91000d49, 0xa907a7ea, 0xf90047e9,
+        0x52800049, 0x52801f4a, 0x29122be9, 0x910003e1,
+        call(va + copyIndex * 4, copy), 0xa94a7bfd, 0x9102c3ff, 0xd65f03c0,
+        44100u, 48000u, 0x01030204u, 0x100c0804u, 0x00010408u, 0x00201810u, 0u};
+  }
+
+  // adr の基準は命令自身、adrp の基準は命令を含む 4 KiB ページ。
+  Address addressAt(Address pc, Address end) const {
+    const auto op = code(pc), reg = op & 31;
+    if (reg == 31 || (op & 0x1f000000) != 0x10000000) return 0;
+    const auto imm = ((op >> 3) & 0x1ffffc) | ((op >> 29) & 3);
+    if (!(op & 0x80000000)) return destination(pc, imm, 21, 1);
+    if (end - pc < 8) return 0;
+    const auto add = code(pc + 4);
+    if ((add & 0xffc003ff) != (0x91000000u | (reg << 5) | reg)) return 0;
+    return destination(pc & ~Address{4095}, imm, 21, 4096) + ((add >> 10) & 4095);
+  }
+
+  struct SbcPatch {
+    Address site{}, ok{}, capability{}, callSite{}, copy{};
+    unsigned base{};
+    bool replaced{};
+  };
+
+  bool sbcLoads(Address site, Address ok, unsigned reg) const {
+    // 下位から順に周波数、5 個のバイト項目、最小・最大ビットプールの読み出しを記録する。
+    unsigned fields = 0;
+    for (auto pc = site; pc < ok; pc += 4) {
+      const auto op = code(pc);
+      if (((op >> 5) & 31) != reg || (op & 31) == 31) continue;
+      const auto imm = (op >> 10) & 4095;
+      if ((op & 0xffc00000) == 0xb9400000) {
+        if (imm == 2) fields |= 1;
+        if (imm == 5) fields |= 0x40;
+        if (imm == 6) fields |= 0x80;
+      }
+      if ((op & 0xffc00000) == 0x39400000 && imm >= 12 && imm <= 16) fields |= 2u << (imm - 12);
+      if ((op & 0xffff8000) == 0x29428000 && ((op >> 10) & 31) != 31 &&
+          ((op >> 10) & 31) != (op & 31)) fields |= 0xc0;
+    }
+    return fields == 0xff;
+  }
+
+  bool sbcReturn(Address site, Address ok, Address ret) const {
+    if (code(ok) != 0x52800020) return false;
+    const auto next = code(ok + 4);
+    const auto fail = ok + 8;
+    auto epilogue = ret;
+    if (isBranch(next)) {
+      epilogue = destination(ok + 4, next, 26);
+      if (epilogue <= fail || epilogue > ret) return false;
+    } else if ((next & 0xfffffc00) != 0xf9401400) return false;
+    bool returnsFalse = false;
+    for (auto pc = fail; pc < epilogue; pc += 4)
+      if (code(pc) == 0x2a1f03e0 || code(pc) == 0x52800000) returnsFalse = true;
+    if (!returnsFalse) return false;
+    for (auto pc = site; pc < ok; pc += 4) {
+      const auto op = code(pc);
+      if ((op & 0xff000010) == 0x54000000 && (op & 15) < 14 &&
+          destination(pc, op >> 5, 19) == fail) return true;
+    }
+    return false;
+  }
+
+  SbcPatch findSbcValidator(Address entry) const {
+    const auto body = functionBody(entry);
+    const auto &s = segments[load(body, 8, true)];
+    const auto ret = firstReturn(body, s.va + s.filesz);
+    SbcPatch result{};
+    unsigned saved = 0;
+    for (auto pc = body; pc - body < 32 * 4 && pc + 4 < ret; pc += 4) {
+      const auto op = code(pc), reg = op & 31;
+      if ((op & 0xffffffe0) == 0xaa0003e0 && reg >= 19 && reg <= 28) saved |= 1u << reg;
+      if ((op & 0xffffffe0) != (0xb9400000u | (tagOff / 4) << 10) || reg == 31) continue;
+      const auto cbz = code(pc + 4);
+      if ((cbz & 0xff00001f) != (0x34000000u | reg)) continue;
+      const auto target = destination(pc + 4, cbz >> 5, 19);
+      if (target <= pc + 4 || target >= ret) return {};
+      result.site = target;
+      break;
+    }
+    if (!saved || !result.site || ret - result.site < sizeof(SbcValidator) + 12) return {};
+    for (auto pc = result.site + sizeof(SbcValidator); ret - pc >= 12; pc += 4) {
+      if (!sbcReturn(result.site, pc, ret)) continue;
+      if (result.ok) return {};
+      result.ok = pc;
+    }
+    if (!result.ok) return {};
+    const auto before = read<SbcValidator>(offset(result.site, sizeof(SbcValidator), true));
+    for (unsigned reg = 19; reg <= 28; ++reg) {
+      if (!(saved & (1u << reg))) continue;
+      // サイズ欄だけ旧版に戻った場合も、置換済みの命令列を純正として扱わない。
+      const auto expected = sbcValidator(result.site, reg, result.ok);
+      unsigned matches = 0;
+      for (size_t i = 0; i < before.size(); ++i) matches += before[i] == expected[i];
+      if (matches >= before.size() - 1) {
+        result.replaced = true;
+        result.base = reg;
+        return result;
+      }
+      if (!sbcLoads(result.site, result.ok, reg)) continue;
+      if (result.base) return {};
+      result.base = reg;
+    }
+    if (!result.base) return {};
+    for (auto pc = result.site; pc < result.site + 6 * 4; pc += 4) {
+      const auto cap = addressAt(pc, result.ok);
+      if (!cap) continue;
+      if (result.capability || (code(pc) & 31) == result.base) return {};
+      result.capability = cap;
+    }
+    if (!result.capability) return {};
+    return result;
+  }
+
+  // x0 と x1 の設定以降は、タグの書き込みと埋め合わせ以外で引数を上書きさせない。
+  bool sbcCallArguments(Address body, Address pc, Address ret, Address capability) const {
+    Address source = 0;
+    unsigned parent = 0;
+    for (unsigned i = 1; i <= 5 && pc - body >= i * 4; ++i) {
+      const auto at = pc - i * 4;
+      const auto op = code(at);
+      if ((op & 0xfffffc1f) == 0x91004000) {
+        if (parent) return false;
+        parent = (op >> 5) & 31;
+        if (parent < 2) return false;
+      } else if ((op & 0x9f00001f) == 0x10000001) {
+        if (source) return false;
+        source = addressAt(at, pc);
+      } else if ((op & 0xffc003ff) == 0x91000021 && i < 5 && at > body &&
+                 (code(at - 4) & 0x9f00001f) == 0x90000001) {
+        if (source) return false;
+        source = addressAt(at - 4, pc);
+        ++i;
+      } else if (op != 0xd503201f && (op & 0xffc00000) != 0xb9000000) return false;
+      if (source && parent) break;
+    }
+    if (!parent || !source || (capability && source != capability)) return false;
+    for (auto at = pc + 4; at < ret && at - pc <= 8; at += 4) {
+      const auto op = code(at);
+      if ((op & 0xffc003ff) == (0xb900001fu | (parent << 5))) return true;
+      if (op == 0xd503201f) continue;
+      if ((op & 0x1c000000) == 0x14000000 || (op & 31) == parent) break;
+    }
+    return false;
+  }
+
+  bool findSbcCall(const Validators &entries, SbcPatch &patch, Address helper) const {
+    const auto body = functionBody(entries.caps);
+    const auto &s = segments[load(body, 4, true)];
+    const auto ret = firstReturn(body, s.va + s.filesz, true);
+    for (auto pc = body; pc < ret; pc += 4) {
+      const auto op = code(pc);
+      if (!isCall(op) || (helper && destination(pc, op, 26) != helper) ||
+          !sbcCallArguments(body, pc, ret, patch.capability)) continue;
+      if (patch.callSite) return false;
+      patch.callSite = pc;
+      patch.copy = destination(pc, op, 26);
+    }
+    if (!patch.callSite) return false;
+    if (helper) {
+      const auto pc = helper + copyIndex * 4;
+      const auto op = code(pc);
+      if (!isCall(op)) return false;
+      patch.copy = destination(pc, op, 26);
+    }
+    // ヘルパー内の bl の即値が壊れて関数の途中や拡張領域を指していないかも確認する。
+    if ((patch.copy >= body && patch.copy <= ret) ||
+        (patch.copy >= patch.site && patch.copy <= patch.ok + 8) ||
+        (helper && patch.copy >= helper - sizeof(Trampoline) && patch.copy < helper + sizeof(SbcCapHelper)))
+      return false;
+    for (auto entry : {entries.codec, entries.aptx, entries.sbc, entries.caps}) {
+      if (entry && (patch.copy == entry || patch.copy == functionBody(entry))) return false;
+    }
+    const auto &segment = segments[load(patch.copy, 4, true)];
+    if (patch.copy - segment.va >= 4) {
+      const auto previous = code(patch.copy - 4);
+      if (previous == 0xd503233f || previous == 0xd503245f || previous == 0xd503237f) return false;
+    }
+    const auto op = code(patch.copy);
+    // 間接参照の場合は PLT エントリの adrp、ldr、add、br まで照合する。
+    if ((op & 0x9f00001f) == 0x90000010) {
+      load(patch.copy, 16, true);
+      return (code(patch.copy + 4) & 0xffc003ff) == 0xf9400211 &&
+             (code(patch.copy + 8) & 0xffc003ff) == 0x91000210 && code(patch.copy + 12) == 0xd61f0220;
+    }
+    return op == 0xd503233f || op == 0xd503245f || op == 0xd503237f ||
+           (op & 0xffc003ff) == 0xd10003ff || (op & 0xffc003e0) == 0xa98003e0;
+  }
+
+  SbcPatch findSbc(const Validators &entries, Address helper) const {
+    if (!entries.sbc) return {};
+    SbcPatch patch{};
+    try {
+      patch = findSbcValidator(entries.sbc);
+      if (patch.site && entries.caps && patch.replaced == bool(helper) &&
+          findSbcCall(entries, patch, helper)) return patch;
+    } catch (const std::runtime_error &) {
+      // 未知の純正実装では両方を見送る。既に拡張済みなら呼び出し元で必ずエラーにする。
+    }
+    require(!patch.replaced, "SBC 検証関数と能力通知の適用状態が一致しません");
+    return {};
+  }
+
+  // 出力を読み直す際に元の bl と照合するため、SBC のコピー先を返す。非対応なら 0。
+  Address process(bool verifyOnly, bool aptxOnly = false, bool requireSbc = false) {
     const auto entries = validators();
-    processAptx(entries, verifyOnly);
-    if (aptxOnly || !entries.ldac) return;
+    const auto copy = processHal(entries, verifyOnly, aptxOnly, requireSbc);
+    if (!aptxOnly && entries.ldac) processLdac(entries.ldac, verifyOnly);
+    return copy;
+  }
+
+  void processLdac(Address entry, bool verifyOnly) {
     LdacPatch patch;
     try {
-      patch = findLdac(entries.ldac);
+      patch = findLdac(entry);
     } catch (const std::runtime_error &) {
-      // 未知の LDAC 実装では従来の aptX Adaptive だけを適用する。
+      // 未知の LDAC 実装では LDAC 部分だけを見送る。
       return;
     }
     if (!patch.site) return;
@@ -426,7 +700,7 @@ struct Elf {
     write(at, patch.words);
   }
 
-  void processAptx(const Validators &entries, bool verifyOnly) {
+  Address processHal(const Validators &entries, bool verifyOnly, bool aptxOnly, bool requireSbc) {
     if (entries.aptx) checkTag(entries.aptx);
     const auto body = functionBody(entries.codec);
     const auto index = load(body, 16, true);
@@ -436,8 +710,9 @@ struct Elf {
     const auto patch = patchSite(body, ret, end);
     const bool patched = isBranch(code(patch));
     require(patched || !verifyOnly, "パッチが適用されていません");
-    const auto start = slack(index, patched);
-    const auto va = s.va + (start - s.offset);
+    const auto existingTarget = patched ? destination(patch, code(patch), 26) : 0;
+    require(!patched || existingTarget, "既存の分岐先が不正です");
+    const auto [start, va, existing] = slack(index, existingTarget, false);
     const auto jump = branch(patch, va);
     require(va > ret && (!patched || code(patch) == jump), "実行セグメント末尾への分岐が不正です");
 
@@ -456,15 +731,39 @@ struct Elf {
         0xb9400000u | ((tagOff / 4) << 10) | (m << 5) | scratch,
         0x7100101fu | (scratch << 5), 0x54000041,
         branch(va + 24, target), branch(va + 28, patch + 4)};
-    if (patched) {
-      require(read<Trampoline>(start) == words, "既存のトランポリンが一致しません");
-      return;
+    if (patched) require(read<Trampoline>(start) == words, "既存のトランポリンが一致しません");
+    // 先行マウント判定は旧版と同じく aptX のみを確認する。
+    if (patched && aptxOnly) return 0;
+    const auto helper = va + sizeof(Trampoline);
+    const bool extended = existing == fullSize;
+    const auto sbc = aptxOnly ? SbcPatch{} : findSbc(entries, extended ? helper : 0);
+    require(sbc.site || (!extended && !requireSbc), "SBC の検証関数または能力通知が一致しません");
+    if (sbc.site) {
+      if (!extended) slack(index, existingTarget, true);
+      const auto redirect = call(sbc.callSite, helper);
+      const auto caps = sbcCapHelper(helper, sbc.copy);
+      const auto validation = sbcValidator(sbc.site, sbc.base, sbc.ok);
+      const auto site = offset(sbc.site, sizeof(validation), true);
+      if (extended) {
+        require(read<SbcValidator>(site) == validation, "既存の SBC 検証関数が一致しません");
+        require(code(sbc.callSite) == redirect && read<SbcCapHelper>(start + sizeof(Trampoline)) == caps,
+                "既存の SBC 能力通知パッチが一致しません");
+        return sbc.copy;
+      }
+      require(!verifyOnly, "SBC パッチが適用されていません");
+      write(site, validation);
+      write(offset(sbc.callSite, 4, true), redirect);
+      write(start + sizeof(Trampoline), caps);
     }
-    write(offset(patch, 4, true), jump);
-    write(start, words);
+    if (!patched) {
+      write(offset(patch, 4, true), jump);
+      write(start, words);
+    }
+    if (patched && !sbc.site) return 0;
     // セクションの境界は変更せず、ローダーが参照する実行セグメントのみ拡張する。
-    s.filesz = s.memsz = start + sizeof(Trampoline) - s.offset;
+    s.filesz = s.memsz = start + (sbc.site ? fullSize : sizeof(Trampoline)) - s.offset;
     write(header.phoff + index * sizeof(Segment), s);
+    return sbc.copy;
   }
 };
 
@@ -491,9 +790,9 @@ bool writeAll(int fd, const Bytes &data) {
   return true;
 }
 
-void patchFile(const char *input, const char *output, bool aptxOnly = false) {
+void patchFile(const char *input, const char *output, bool aptxOnly = false, bool requireSbc = false) {
   auto data = readFile(input);
-  Elf(data).process(!output, aptxOnly);
+  const auto originalCopy = Elf(data).process(!output, aptxOnly, requireSbc);
   if (!output) return;
   std::string temp = std::string(output) + ".XXXXXX";
   int fd = mkstemp(temp.data());
@@ -504,7 +803,7 @@ void patchFile(const char *input, const char *output, bool aptxOnly = false) {
     require(written && !closed, "書き込みまたは同期に失敗しました");
     auto check = readFile(temp.c_str());
     require(check == data);
-    Elf(check).process(true);
+    require(Elf(check).process(true) == originalCopy, "SBC のコピー先が元の呼び出しと一致しません");
     require(!std::rename(temp.c_str(), output), "置換に失敗しました");
   } catch (...) {
     std::remove(temp.c_str());
@@ -516,11 +815,12 @@ void patchFile(const char *input, const char *output, bool aptxOnly = false) {
 #ifndef PATCHER_TEST
 int run_patch_bt_audio_hal(int argc, char **argv) {
   if (argc != 3) {
-    std::fprintf(stderr, "使い方：codec_patcher audio-hal <入力.so> <出力.so> または codec_patcher audio-hal (--verify-only | --is-patched) <入力.so>\n");
+    std::fprintf(stderr, "使い方：codec_patcher audio-hal <入力.so> <出力.so> または codec_patcher audio-hal (--verify-only | --verify-sbc | --is-patched) <入力.so>\n");
     return 2;
   }
   try {
     if (std::string_view(argv[1]) == "--verify-only") patchFile(argv[2], nullptr);
+    else if (std::string_view(argv[1]) == "--verify-sbc") patchFile(argv[2], nullptr, false, true);
     else if (std::string_view(argv[1]) == "--is-patched") patchFile(argv[2], nullptr, true);
     else patchFile(argv[1], argv[2]);
     return 0;

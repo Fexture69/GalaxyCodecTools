@@ -1,11 +1,26 @@
 package net.ryuya_dev.galaxycodectools
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompanionModuleInstallerTest {
     private val stage = CompanionStage(stagedVersionCode = 14, stagedBootCount = 42)
+
+    @Test fun missingBluetoothProcessIsNotASuccessfulRestart() {
+        val output = "GCT_BT_NOT_RUNNING\nwarning"
+        assertEquals(BluetoothRestartResult(false, notRunning = true, output = output),
+            BluetoothRestartResult.from(RootResult(true, output)))
+    }
+
+    @Test fun bluetoothRestartPreservesSuccessDenialAndCommandFailure() {
+        assertEquals(BluetoothRestartResult(true), BluetoothRestartResult.from(RootResult(true, "")))
+        assertEquals(BluetoothRestartResult(false, rootDenied = true, output = "Denied"),
+            BluetoothRestartResult.from(RootResult(false, "Denied", rootDenied = true)))
+        assertEquals(BluetoothRestartResult(false, output = "Timeout"),
+            BluetoothRestartResult.from(RootResult(false, "Timeout")))
+    }
 
     @Test fun sameBootKeepsPendingVersion() {
         assertTrue(stage.isPendingReboot(currentBootCount = 42, bundledVersionCode = 14))
