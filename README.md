@@ -4,6 +4,23 @@
 
 **最新版 `v0.3.39`**
 
+## Galaxy S24+ (`SM-S926B` / Exynos 2400 `e2s` / `S926BXXSJEZK1`) Port Changes
+
+This fork adapts upstream `OneUI-Mods/GalaxyCodecTools` **`v0.3.39`** (`febd2b6`) for **Samsung Galaxy S24+ (`SM-S926B`, `e2s`, Exynos 2400 `s5e9945`, Android 17 / API 37, One UI 9.0, firmware `S926BXXSJEZK1`)** while keeping Snapdragon behavior untouched on other devices. See [docs/EXYNOS-E2S.md](docs/EXYNOS-E2S.md) for full details.
+
+- **Exynos 2400 (`e2s`) hardware gate (`E2sProfile.kt`, `HookEntry.kt`, `ConfigStore.kt`, `ConfigProvider.kt`, `MainActivity.kt`)**:
+  - Unlocks software A2DP codecs (**LHDC v5**, **aptX HD**, **Opus**, **SBC XQ** software dual-channel up to 618 kbps, plus **A2DP Sink** & codec priority) on verified EZK1 (`libbluetooth_jni.so` Build ID `e3ea020fc78ad1fdd87ca24a21ff07c1`), while keeping Snapdragon ADSP offload (`update_hal=0`), Companion, QHS, aptX Adaptive/LL, and `system_server` hooks disabled.
+- **EZK1 LHDC v5 1000 kbps stability & Auto-ABR (`BluetoothCodecHook.cpp`, `LhdcScheduler*.h`, `LhdcAuto*.h`, `A2dpHooks.kt`, `CodecPolicy.kt`)**:
+  - Builds on upstream `v0.3.39`'s dynamic `Lhdcv5RuntimePatch` (`179` overflow checks, SEH `setup_codec` at `0x8503f8`, Dual-Audio enqueue at `0x68f1d0`) and adds six EZK1-verified fixes:
+    1. `LHDCV5_PACE`: 20 ms → 10 ms smooth encoder pacing (`0x983494`).
+    2. `LHDCV5_SCHED`: dynamic TX queue cap scaling (`50 / 28 / 18`) + selective oldest-packet trim (`0x68f17c`).
+    3. `LHDCV5_L2C`: L2CAP in-flight pipeline cap raised `4/5 → 7/8` (`0x6431f0` / `0x643254`).
+    4. `lhdc_reconfig`: `A2DP_CodecTypeEquals → A2DP_CodecEquals` (`0x648d70`) enabling in-place `48 → 96 kHz` AVDTP reconfiguration.
+    5. `lhdc_sat`: saturating `INT32_MAX` clamp in `lhdc_enc_freq_shift` (`0x3ba4c4` / `0x3bac1c`) preventing negative total-energy wraparound.
+    6. `LHDCV5_AUTO`: queue-depth ABR stepping (400/320/256 kbps) in Auto mode, plus automatic **96 kHz promotion** in `A2dpHooks` when `1000 kbps` is selected on 96 kHz-capable peers.
+
+---
+
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus / SBC XQ** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
 

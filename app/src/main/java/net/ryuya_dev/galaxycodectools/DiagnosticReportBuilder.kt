@@ -157,6 +157,7 @@ internal object DiagnosticReportBuilder {
         with(snapshot) {
             appendLine("updatedAt=$updatedAt")
             appendLine("pid=$pid")
+            if (E2sProfile.active) appendLine("deviceProfile=e2s_software_ezk1")
             appendLine("snapdragonSupported=$snapdragonSupported")
             appendLine("hookReady=$hookReady")
             appendLine("moduleVersionCode=$moduleVersionCode")

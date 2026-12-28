@@ -4,6 +4,8 @@ package net.ryuya_dev.galaxycodectools.nativebridge
 object NativeBindings {
     @JvmStatic fun load() = System.loadLibrary("galaxycodectools")
 
+    @JvmStatic external fun configureE2sProfile(enabled: Boolean)
+
     @JvmStatic external fun configure(
         masterEnabled: Boolean,
         unlockAptxHd: Boolean,

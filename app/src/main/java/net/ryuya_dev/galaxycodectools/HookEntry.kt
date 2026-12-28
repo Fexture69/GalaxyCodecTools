@@ -96,6 +96,9 @@ private fun nativeDigest(info: ApplicationInfo): String = ZipFile(info.sourceDir
 internal class NativeBridge(val loader: ClassLoader) {
     private val bindings = loader.loadClass("net.ryuya_dev.galaxycodectools.nativebridge.NativeBindings")
         .also { check(it.classLoader === loader) }
+    private val configureE2sProfile = runCatching {
+        bindings.getMethod("configureE2sProfile", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configure = runCatching {
         bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
@@ -162,6 +165,8 @@ internal class NativeBridge(val loader: ClassLoader) {
     }
 
     fun configure(s: CodecSettings) {
+        runCatching { configureE2sProfile?.invoke(null, E2sProfile.active) }
+            .onFailure { hookWarning("configureE2sProfile", it) }
         runCatching { configureCallAudio?.invoke(null, s.keepHighQualityInVoipActive || s.disableBluetoothMicActive) }
             .onFailure { hookWarning("configureCallAudio", it) }
         // 初回の configure でフックが登録されるため、プロパティの判定条件を先に渡す。
@@ -280,7 +285,7 @@ class HookEntry : XposedModule() {
                     requireMainProcess = true,
                 )) return
             val props = SnapdragonGuard.properties()
-            if (!SnapdragonGuard.supported(props)) {
+            if (!SnapdragonGuard.supported(props) && !E2sProfile.active) {
                 // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
                 withApplication(target) { app ->
                     recordStart(app, false, props)

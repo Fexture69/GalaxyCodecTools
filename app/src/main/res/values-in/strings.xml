@@ -370,4 +370,8 @@
     <string name="diagnostic_clear_failed">Tidak dapat menghapus log.</string>
     <string name="diagnostic_model">Model: %1$s · One UI: %2$s</string>
     <string name="diagnostic_missing_hooks">Hook yang hilang</string>
+    <string name="e2s_profile">Exynos 2400 (e2s)</string>
+    <string name="e2s_hint">Mode A2DP perangkat lunak untuk SM-S926B (S926BXXSJEZK1). Offload Snapdragon, Companion, dan hook System Framework dinonaktifkan.</string>
+    <string name="e2s_mismatch">Tanda tangan stack Bluetooth EZK1 bawaan tidak cocok; hook native tetap nonaktif.</string>
+    <string name="lhdc_bitrate_hint_e2s">Otomatis memakai ABR kedalaman antrean EZK1 (400/320/256 kbps). 1000 kbps tetap menaikkan 48 kHz ke 96 kHz jika didukung dan memakai pacing 10 ms.</string>
 </resources>

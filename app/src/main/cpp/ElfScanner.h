@@ -82,6 +82,14 @@ struct Targets {
   bool hasAptxHdGate{}, hasLhdcv5Gate{}, hasOpusGate{}, hasLc3Gate{};
 };
 
+// The e2s software profile uses direct A2DP targets only. Reject a replaced Bluetooth APEX.
+inline bool matchesE2sStack(const Image &image, const Targets &t) {
+  return std::string_view(image.buildId) == "e3ea020fc78ad1fdd87ca24a21ff07c1" &&
+      !t.conflictMask && t.supported && t.create && t.hasAptxHdGate && t.hasLhdcv5Gate &&
+      t.hasOpusGate && t.sinkSupported && t.getDecoder && t.aacSinkCtor &&
+      t.sinkSbcIndex == 13 && t.sinkAacIndex == 14 && t.sinkOpusIndex == 15;
+}
+
 bool isBluetooth(std::string_view name);
 Image findImage();
 Address findLeAudioContextOverride(const Image &image);

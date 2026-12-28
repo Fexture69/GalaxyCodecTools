@@ -22,6 +22,7 @@ internal class ReportOrder {
 }
 
 internal const val RESET_EPOCH = "guard_reset_epoch"
+private const val E2S_OPTED_IN = "e2s_opted_in"
 
 // 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
 private const val NATIVE_STATUS_LIMIT = 12288
@@ -209,7 +210,11 @@ internal class ConfigStore(context: Context) {
     fun read() = synchronized(prefs) {
         val data = cachedSettings ?: Bundle().apply {
             val values = prefs.all
-            settingsFrom(bundleOfValues(values)).writeSettings(::putBoolean, ::putString, ::putInt)
+            val parsed = settingsFrom(bundleOfValues(values))
+            val effective = if (E2sProfile.active) {
+                E2sProfile.defaults(parsed, values[E2S_OPTED_IN] == true)
+            } else parsed
+            effective.writeSettings(::putBoolean, ::putString, ::putInt)
             putLong(RESET_EPOCH, values[RESET_EPOCH] as? Long ?: 0L)
         }.also { cachedSettings = it }
         Bundle(data)
@@ -217,7 +222,11 @@ internal class ConfigStore(context: Context) {
 
     fun save(s: CodecSettings) = synchronized(prefs) {
         val editor = prefs.edit()
-        s.writeSettings(editor::putBoolean, editor::putString, editor::putInt)
+        val effective = if (E2sProfile.active) {
+            editor.putBoolean(E2S_OPTED_IN, true)
+            E2sProfile.softwareOnly(s)
+        } else s
+        effective.writeSettings(editor::putBoolean, editor::putString, editor::putInt)
         editor.apply()
         cachedSettings = null
     }

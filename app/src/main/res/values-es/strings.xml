@@ -370,4 +370,8 @@
     <string name="diagnostic_clear_failed">No se pudo borrar el registro.</string>
     <string name="diagnostic_model">Modelo: %1$s · One UI: %2$s</string>
     <string name="diagnostic_missing_hooks">Hooks faltantes</string>
+    <string name="e2s_profile">Exynos 2400 (e2s)</string>
+    <string name="e2s_hint">Modo A2DP por software para SM-S926B (S926BXXSJEZK1). Se desactivan la descarga Snapdragon, Companion y los hooks de System Framework.</string>
+    <string name="e2s_mismatch">La firma de la pila Bluetooth EZK1 de fábrica no coincidió; los hooks nativos permanecieron inactivos.</string>
+    <string name="lhdc_bitrate_hint_e2s">Automático usa ABR por cola de EZK1 (400/320/256 kbps). 1000 kbps fijo promueve 48 kHz a 96 kHz cuando el dispositivo lo anuncia y aplica cadencia de 10 ms.</string>
 </resources>

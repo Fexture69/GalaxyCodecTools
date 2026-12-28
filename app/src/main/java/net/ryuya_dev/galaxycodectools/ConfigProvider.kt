@@ -104,6 +104,9 @@ class ConfigProvider : ContentProvider() {
                 if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
                     val report = store.snapshot()
                     val status = report.status
+                    if (E2sProfile.active && status["is_supported"] != "1") {
+                        putBoolean("masterEnabled", false)
+                    }
                     putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial"))
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&

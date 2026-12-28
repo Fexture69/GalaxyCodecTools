@@ -7,9 +7,12 @@
 #include <cinttypes>
 #include "AacSinkDecoder.h"
 #include "LeAudioVoipContext.h"
+#include "LhdcAutoBinding.h"
+#include "LhdcSchedulerBinding.h"
 #include "SinkCodecPolicy.h"
 #include "SbcXqCodec.h"
 #include <algorithm>
+#include <cstdlib>
 #ifdef __ANDROID__
 #include <android/api-level.h>
 #include <dlfcn.h>
@@ -43,6 +46,7 @@ using LeAudioEncodingMetadata = void (*)(void *, const void *);
 using SysPropOptionalBool = uint16_t (*)(const char *);
 using OsiPropGetBool = bool (*)(const char *, bool);
 
+std::atomic<bool> e2sProfile{};
 std::atomic<bool> masterEnabled{}, unlockAptxHd{}, unlockLhdcv5{}, unlockOpus{}, offloadAptxHd{};
 std::atomic<bool> offloadLdac{}, ldacExamined{}, playbackScanned{};
 std::atomic<uint64_t> ldacHalFallbackHits{};
@@ -481,6 +485,157 @@ std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5
 std::mutex lhdcv5EnqMutex;
 bool lhdcv5EnqExamined{};
 
+std::atomic<LhdcAutoBinding::Send> originalLhdcSend{};
+std::atomic<uint64_t> lhdcAutoChanges{};
+std::atomic<LhdcSchedulerBinding::InitEncoder> originalLhdcInitEncoder{};
+std::atomic<LhdcSchedulerBinding::EnqueueCallback> originalLhdcEnqueue{};
+std::atomic<bool> lhdcOwnsQueueLimit{}, lhdcL2capPatched{}, lhdcReconfigPatched{}, lhdcFreqSatPatched{};
+std::atomic<bool> lhdcE2sEarlyExamined{}, lhdcE2sStreamExamined{};
+std::atomic<uint32_t> lhdcSchedIntervalMs{}, lhdcSchedQueueCap{};
+std::atomic<uint64_t> lhdcSchedTrims{};
+
+int lhdcInitEncoder(void *handle, uint32_t sampleRate, uint32_t bitsPerSample,
+                    uint32_t bitrateIndex, uint32_t mtu, uint32_t intervalMs) {
+  const auto init = originalLhdcInitEncoder.load();
+  if (!init) return -1;
+  using B = LhdcSchedulerBinding;
+  const B data{image.baseAddress};
+  const bool active = enabled() && unlockLhdcv5;
+  const uint32_t targetInterval = active ? lhdcPacingIntervalMs(intervalMs) : intervalMs;
+  int rc = init(handle, sampleRate, bitsPerSample, bitrateIndex, mtu, targetInterval);
+  if (rc != 0 && targetInterval != intervalMs) {
+    rc = init(handle, sampleRate, bitsPerSample, bitrateIndex, mtu, intervalMs);
+    if (rc == 0) lhdcSchedIntervalMs.store(intervalMs, std::memory_order_relaxed);
+    return rc;
+  }
+  if (rc == 0 && active && enabled() && unlockLhdcv5) {
+    if (targetInterval == 10u) data.write<uint8_t>(B::lhdcLowLatencyFlag, 1u);
+    lhdcSchedIntervalMs.store(targetInterval, std::memory_order_relaxed);
+    recordEvent("LHDCV5_PACE", "sr=%u bps=%u q=%u mtu=%u ms=%u->%u",
+                sampleRate, bitsPerSample, bitrateIndex, mtu, intervalMs, targetInterval);
+  }
+  return rc;
+}
+
+bool lhdcEnqueueCallback(void *packet, size_t framesN, uint32_t bytesRead) {
+  const auto enqueue = originalLhdcEnqueue.load();
+  if (!enqueue) return false;
+  using B = LhdcSchedulerBinding;
+  const B data{image.baseAddress};
+  const bool active = enabled() && unlockLhdcv5;
+  const auto activeIface = data.read<Address>(B::encoderInterface);
+  const bool isLhdcActive = active &&
+      activeIface == data.base + B::lhdcEncoderInterface &&
+      data.read<uint8_t>(B::lhdcInitialized) == 1;
+  if (isLhdcActive) {
+    uint32_t framesPerPacket = 1u;
+    if (auto *handle = data.read<void *>(B::lhdcHandle)) {
+      std::memcpy(&framesPerPacket,
+                  static_cast<const uint8_t *>(handle) + B::handleFramesPerPacketOff,
+                  sizeof(framesPerPacket));
+    }
+    const uint8_t limit = lhdcTargetQueueLimit(framesPerPacket);
+    data.write<uint8_t>(B::maxTxQueueLen, limit);
+    lhdcSchedQueueCap.store(limit, std::memory_order_relaxed);
+    lhdcOwnsQueueLimit.store(true, std::memory_order_relaxed);
+    if (data.read<uint8_t>(B::txFlush) == 0u) {
+      if (void *queue = data.read<void *>(B::txAudioQueue)) {
+        LhdcEnqueueStats stats{
+            data.read<uint64_t>(B::droppedTotal),
+            data.read<uint64_t>(B::droppedMax),
+            data.read<uint64_t>(B::dropouts),
+        };
+        const size_t dropped = lhdcTrimQueueForLimit(
+            queue, limit,
+            reinterpret_cast<B::QueueLength>(data.base + B::fixedQueueLength),
+            reinterpret_cast<B::QueueTryDequeue>(data.base + B::fixedQueueTryDequeue),
+            std::free, stats);
+        if (dropped) {
+          data.write<uint64_t>(B::droppedTotal, stats.totalDropped);
+          data.write<uint64_t>(B::droppedMax, stats.maxDropped);
+          data.write<uint64_t>(B::dropouts, stats.dropouts);
+          lhdcSchedTrims.fetch_add(dropped, std::memory_order_relaxed);
+        }
+      }
+    }
+  } else if (lhdcOwnsQueueLimit.exchange(false, std::memory_order_relaxed)) {
+    const uint8_t restored = lhdcRestoreQueueLimit(data.read<uint8_t>(B::sscTenMsFlag) != 0u);
+    data.write<uint8_t>(B::maxTxQueueLen, restored);
+    lhdcSchedQueueCap.store(restored, std::memory_order_relaxed);
+  }
+  return enqueue(packet, framesN, bytesRead);
+}
+
+// EZK1 calls this on the A2DP worker under its encoder lock.
+void lhdcSend(uint64_t nowUs, void *context) {
+  const auto send = originalLhdcSend.load();
+  if (!send) return;
+  using B = LhdcAutoBinding;
+  static thread_local LhdcAutoStream stream;
+  const B data{image.baseAddress};
+  if (enabled() && unlockLhdcv5 && data.read<uint8_t>(B::initialized) == 1) {
+    if (stream.update(nowUs, data.read<void *>(B::handle), data.read<uint32_t>(B::mode),
+                      data.read<uint32_t>(B::minimum), data.read<uint32_t>(B::depth),
+                      reinterpret_cast<B::GetRate>(data.base + B::getRate),
+                      reinterpret_cast<B::SetRate>(data.base + B::setRate)))
+      ++lhdcAutoChanges;
+  } else {
+    stream = {};
+  }
+  send(nowUs, context);
+}
+
+void installE2sHook(const char *name, Address target, void *replacement, void **backup) noexcept {
+  const auto hook = installHook.load();
+  if (!hook || !target || !image.isCode(target)) return;
+  void *orig{};
+  const int rc = hook(reinterpret_cast<void *>(target), replacement, &orig);
+  if (rc == 0 && orig) {
+    *backup = orig;
+  } else {
+    recordEvent("HOOK", "%s=rc:%d", name, rc);
+  }
+}
+
+void attemptLhdcv5E2sEarlyPatches() noexcept {
+  if (!e2sProfile || !lhdcv5OvfPatched.load() || !matchesE2sStack(image, targets)) return;
+  if (lhdcE2sEarlyExamined.exchange(true)) return;
+  const auto reconfigRes = applyLhdcReconfigPatch(image);
+  lhdcReconfigPatched = reconfigRes.ok;
+  const auto satRes = applyLhdcFreqShiftSaturatePatch(image);
+  lhdcFreqSatPatched = satRes.ok;
+  recordEvent("LHDCV5_E2S_EARLY", "reconfig=%d sat=%d err=%s/%s",
+              reconfigRes.ok, satRes.ok, reconfigRes.error, satRes.error);
+}
+
+void attemptLhdcv5E2sStreamHooks() noexcept {
+  if (!e2sProfile || !lhdcv5OvfPatched.load() || !lhdcv5EnqOk.load() || !matchesE2sStack(image, targets)) return;
+  if (lhdcE2sStreamExamined.exchange(true)) return;
+  if (lhdcAutoLayoutMatches(image)) {
+    void *orig{};
+    installE2sHook("lhdcSend", image.baseAddress + LhdcAutoBinding::send,
+                   reinterpret_cast<void *>(lhdcSend), &orig);
+    if (orig) originalLhdcSend.store(reinterpret_cast<LhdcAutoBinding::Send>(orig));
+    recordEvent("LHDCV5_AUTO", "installed=%d", originalLhdcSend.load() != nullptr);
+  }
+  if (lhdcSchedulerLayoutMatches(image)) {
+    void *origInit{};
+    installE2sHook("lhdcInit", image.baseAddress + LhdcSchedulerBinding::initEncoder,
+                   reinterpret_cast<void *>(lhdcInitEncoder), &origInit);
+    if (origInit) originalLhdcInitEncoder.store(reinterpret_cast<LhdcSchedulerBinding::InitEncoder>(origInit));
+    void *origEnq{};
+    installE2sHook("lhdcEnqueue", image.baseAddress + LhdcSchedulerBinding::enqueueCallback,
+                   reinterpret_cast<void *>(lhdcEnqueueCallback), &origEnq);
+    if (origEnq) originalLhdcEnqueue.store(reinterpret_cast<LhdcSchedulerBinding::EnqueueCallback>(origEnq));
+    const auto l2cRes = applyLhdcL2capPipelinePatch(image);
+    lhdcL2capPatched = l2cRes.ok;
+    recordEvent("LHDCV5_SCHED", "init=%d enq=%d l2c=%d reconfig=%d sat=%d err=%s",
+                originalLhdcInitEncoder.load() != nullptr,
+                originalLhdcEnqueue.load() != nullptr,
+                l2cRes.ok, lhdcReconfigPatched.load(), lhdcFreqSatPatched.load(), l2cRes.error);
+  }
+}
+
 void attemptLhdcv5EnqueuePatch() {
   if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate) return;
   // 送受信が重なった場合も、先に入った側の書き換えが終わるまで待つ。
@@ -492,6 +647,7 @@ void attemptLhdcv5EnqueuePatch() {
   lhdcv5EnqError = error ? error : "none";
   lhdcv5EnqOk = !error;
   recordEvent("LHDCV5_ENQ", "ok=%d err=%s", !error, lhdcv5EnqError.load());
+  if (!error) attemptLhdcv5E2sStreamHooks();
 }
 
 void attemptLhdcv5RuntimePatches() {
@@ -503,6 +659,7 @@ void attemptLhdcv5RuntimePatches() {
   lhdcv5OvfError = ovfError ? ovfError : "none";
   recordEvent("LHDCV5_OVF", "found=%zu patched=%zu err=%s", checks.count, lhdcv5OvfPatched.load(),
               lhdcv5OvfError.load());
+  if (!ovfError) attemptLhdcv5E2sEarlyPatches();
   const auto hal = findLhdcv5SehSetupCodecPatch(image);
   const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
   lhdcv5HalError = halError ? halError : "none";
@@ -1602,11 +1759,20 @@ void installAptxLlHooks(const AptxAdaptiveTargets &t) noexcept {
 // どの機能を先に有効にしても、フック前の探索結果を再利用する。
 void attemptPlaybackHooks() noexcept {
   if (!enabled()) return;
+  const bool wantSbc = sbcXqMode != SbcXqMode::Off;
+  if (e2sProfile) {
+    if (wantSbc) {
+      installDiagnostic("sbcEncoderInit", targets.sbcEncoderInit, sbcEncoderInitHook, originalSbcEncoderInit, {});
+      if (targets.hasSbcSetCodecConfig())
+        installDiagnostic("sbcSetCodecConfig", targets.sbcSetCodecConfig,
+                          sbcSetCodecConfigHook, originalSbcSetCodecConfig, {});
+    }
+    return;
+  }
   const bool wantAdaptive = targets.create && unlockAptxAdaptive && !adaptiveExamined;
   const bool wantLl = targets.create && unlockAptxLl && !aptxLlExamined;
   const bool wantLdac = offloadLdac && !ldacExamined;
   const bool wantStandard = !standardExamined && adaptiveDiagSnapshot().llRequested;
-  const bool wantSbc = sbcXqMode != SbcXqMode::Off;
   if (!wantAdaptive && !wantLl && !wantLdac && !wantStandard && !wantSbc) return;
   if (!playbackScanned) {
     adaptive = resolveAptxAdaptive(image, targets, true);
@@ -1701,7 +1867,7 @@ void installTargets() noexcept {
   Transaction tx{};
   avdtScbSndAbort = nullptr;
   // 通話コンテキストの登録と解除は A2DP 本体の成否から独立させる。
-  if (targets.leAudioContextOverride || targets.leAudioEncodingMetadata) {
+  if (!e2sProfile && (targets.leAudioContextOverride || targets.leAudioEncodingMetadata)) {
     const auto backend = callAudioBackend();
     installDiagnostic("leAudioContextOverride", targets.leAudioContextOverride,
                       leAudioContextOverrideHook, originalLeAudioContextOverride, tx, backend);
@@ -1709,7 +1875,8 @@ void installTargets() noexcept {
                       leAudioEncodingMetadataHook, originalLeAudioEncodingMetadata, tx, backend);
     leVoipCtxReady = originalLeAudioContextOverride.load() || originalLeAudioEncodingMetadata.load();
   }
-  if (!targets.supported && (!targets.inlineGates() || targets.conflictMask)) {
+  if ((e2sProfile && !matchesE2sStack(image, targets)) ||
+      (!targets.supported && (!targets.inlineGates() || targets.conflictMask))) {
     state = "signature_not_found";
     coreFailStep = "resolve";
     coreFailRc = -1;
@@ -1719,7 +1886,7 @@ void installTargets() noexcept {
   try {
     if (tx.add("supported", targets.supported, supported, originalSupport) &&
         tx.add("create", targets.create, createCodec, originalCreate) &&
-        tx.add("update", targets.update, updateHal, originalUpdate) &&
+        (e2sProfile || tx.add("update", targets.update, updateHal, originalUpdate)) &&
         tx.add("sinkSupported", targets.sinkSupported, sinkCodecSupported, originalSinkSupported) &&
         tx.add("getDecoder", targets.getDecoder, getDecoderInterface, originalGetDecoder) &&
         (targets.supported || patchInlineGates(image, targets))) {
@@ -1727,7 +1894,7 @@ void installTargets() noexcept {
       coreFailRc = 0;
       ready = true;
       refreshAvdtAbortTarget();
-      state = targets.create && targets.update && targets.sinkSupported && targets.getDecoder
+      state = targets.create && (e2sProfile || targets.update) && targets.sinkSupported && targets.getDecoder
                   ? "installed" : "partial";
       recordEvent("HOOK", "core=%s", state.load());
       installDiagnostic("avdtMsgPrsCfg", targets.avdtMsgPrsCfg, avdtMsgPrsCfgHook, originalAvdtPrs, tx);
@@ -1738,15 +1905,17 @@ void installTargets() noexcept {
       }
       installDiagnostic("btaAvCoDisableCurrentCodec", targets.btaAvCoDisableCurrentCodec,
                         btaAvCoDisableCurrentCodecHook, originalDisableCurrentCodec, tx);
-      if (targets.hasLeAudioPreferredMatch()) {
-        installDiagnostic("leAudioPreferredMatch", targets.leAudioPreferredMatch,
-                          leAudioPreferredMatchHook, originalLeAudioPreferredMatch, tx);
-        leAudioPrefMatchReady = originalLeAudioPreferredMatch.load() != nullptr;
+      if (!e2sProfile) {
+        if (targets.hasLeAudioPreferredMatch()) {
+          installDiagnostic("leAudioPreferredMatch", targets.leAudioPreferredMatch,
+                            leAudioPreferredMatchHook, originalLeAudioPreferredMatch, tx);
+          leAudioPrefMatchReady = originalLeAudioPreferredMatch.load() != nullptr;
+        }
+        installDiagnostic("sysPropOptionalBool", targets.sysPropOptionalBool,
+                          sysPropOptionalBoolHook, originalSysPropOptionalBool, tx);
+        installDiagnostic("osiPropGetBool", targets.osiPropGetBool,
+                          osiPropGetBoolHook, originalOsiPropGetBool, tx);
       }
-      installDiagnostic("sysPropOptionalBool", targets.sysPropOptionalBool,
-                        sysPropOptionalBoolHook, originalSysPropOptionalBool, tx);
-      installDiagnostic("osiPropGetBool", targets.osiPropGetBool,
-                        osiPropGetBoolHook, originalOsiPropGetBool, tx);
       attemptPlaybackHooks();
       attemptLhdcv5RuntimePatches();
       return;
@@ -1815,6 +1984,12 @@ LibraryLoaded native_init(const NativeApi *api) {
   installHook = api->hook;
   requestInstall();
   return libraryLoaded;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureE2sProfile(
+    JNIEnv *, jclass, jboolean enabled) {
+  e2sProfile = enabled;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1999,6 +2174,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "sbc_xq_fb=%d;sbc_xq_peer_dual=%d;sbc_xq_peer_max_bp=%d;sbc_xq_target_bp=%d;"
       "sbc_xq_hal_bp=%d;sbc_xq_hal_mtu=%d;sbc_xq_sw_bp=%d;sbc_xq_kbps=%d;sbc_xq_reason=%s;"
       "rva_sbc_setcfg=0x%llx;rva_sbc_enc_init=0x%llx;"
+      "lhdc_auto=%d;lhdc_auto_changes=%" PRIu64 ";"
+      "lhdc_sched=%d;lhdc_sched_ms=%u;lhdc_sched_qcap=%u;lhdc_sched_trims=%" PRIu64 ";"
+      "lhdc_l2c=%d;lhdc_reconfig=%d;lhdc_sat=%d;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
       "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
@@ -2087,6 +2265,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       sbcXqAutoFallback.load(), sbcXqPeerDual.load(), sbcXqPeerMaxBp.load(), sbcXqTargetBp.load(),
       sbcXqHalBp.load(), sbcXqHalMtu.load(), sbcXqSwBp.load(), sbcXqKbps.load(), sbcXqReason.load(),
       rva(scan.sbcSetCodecConfig), rva(scan.sbcEncoderInit),
+      originalLhdcSend.load() != nullptr, lhdcAutoChanges.load(),
+      originalLhdcInitEncoder.load() != nullptr && originalLhdcEnqueue.load() != nullptr,
+      lhdcSchedIntervalMs.load(), lhdcSchedQueueCap.load(), lhdcSchedTrims.load(),
+      lhdcL2capPatched.load(), lhdcReconfigPatched.load(), lhdcFreqSatPatched.load(),
       // 登録失敗を未到達と誤診しないよう、実際に観測できる入口だけを公開する。
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),

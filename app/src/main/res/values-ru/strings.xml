@@ -370,4 +370,8 @@
     <string name="diagnostic_clear_failed">Не удалось очистить журнал.</string>
     <string name="diagnostic_model">Модель: %1$s · One UI: %2$s</string>
     <string name="diagnostic_missing_hooks">Отсутствующие хуки</string>
+    <string name="e2s_profile">Exynos 2400 (e2s)</string>
+    <string name="e2s_hint">Программный режим A2DP для SM-S926B (S926BXXSJEZK1). Аппаратный оффлоад Snapdragon, Companion и хуки System Framework отключены.</string>
+    <string name="e2s_mismatch">Сигнатура штатного стека Bluetooth EZK1 не совпала; нативные хуки не активированы.</string>
+    <string name="lhdc_bitrate_hint_e2s">Авто использует ABR EZK1 по глубине очереди (400/320/256 кбит/с). Фиксированные 1000 кбит/с повышают 48 кГц до 96 кГц при поддержке и включают интервал 10 мс.</string>
 </resources>

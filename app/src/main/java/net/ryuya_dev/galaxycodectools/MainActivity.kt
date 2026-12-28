@@ -320,7 +320,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun preferences() {
-        val updateBanner = companionBanner()
+        val updateBanner = if (E2sProfile.active) null else companionBanner()
         val updateSyncBanner = bluetoothSyncBanner()
         val status = sectionCard(R.string.status_title)
         val badges = status.row()
@@ -345,19 +345,27 @@ class MainActivity : AppCompatActivity() {
         shortcuts.rowButton(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
         val restart = status.button(R.string.bt_restart, ::confirmBluetoothRestart)
 
-        val updateLeAudio = leAudioCard()
-        val updateCalls = callsCard()
+        val updateLeAudio: (Boolean) -> Unit = if (E2sProfile.active) ({}) else leAudioCard()
+        val updateCalls: (Boolean) -> Unit = if (E2sProfile.active) ({}) else callsCard()
 
         val codecs = sectionCard(R.string.section_a2dp, R.string.unlock)
         val unlock = codecs.childColumn()
+        if (E2sProfile.active) {
+            unlock.label(getString(R.string.e2s_hint), M.style.TextAppearance_Material3_BodySmall)
+            unlock.divider()
+        }
         val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd, singleLineHint = true) {
             save(settings.copy(unlockAptxHd = it))
         }
-        unlock.divider()
-        val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.adaptive_summary,
-            settings.unlockAptxAdaptive)
-        unlock.divider()
-        val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
+        val adaptive = if (E2sProfile.active) null else {
+            unlock.divider()
+            unlock.toggle(getString(R.string.adaptive_experimental), R.string.adaptive_summary,
+                settings.unlockAptxAdaptive)
+        }
+        val qhs = if (E2sProfile.active) null else {
+            unlock.divider()
+            unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
+        }
         unlock.divider()
         val lhdc = unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
             save(settings.copy(unlockLhdcv5 = it))
@@ -367,101 +375,110 @@ class MainActivity : AppCompatActivity() {
         unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus, singleLineHint = true) {
             save(settings.copy(unlockOpus = it))
         }
-        unlock.divider()
-        val aptxLl = unlock.toggle("aptX Low Latency", R.string.aptx_ll_summary, settings.unlockAptxLl) {
-            save(settings.copy(unlockAptxLl = it))
+        val aptxLl = if (E2sProfile.active) null else {
+            unlock.divider()
+            unlock.toggle("aptX Low Latency", R.string.aptx_ll_summary, settings.unlockAptxLl) {
+                save(settings.copy(unlockAptxLl = it))
+            }
         }
-        codecs.expandableDetails(R.string.details_show, listOf(
-            adaptive.text to R.string.unlock_adaptive,
-            qhs.text to R.string.qhs_hint,
-            aptxLl.text to R.string.unlock_aptx_ll,
-        ))
+        if (!E2sProfile.active && adaptive != null && qhs != null && aptxLl != null) {
+            codecs.expandableDetails(R.string.details_show, listOf(
+                adaptive.text to R.string.unlock_adaptive,
+                qhs.text to R.string.qhs_hint,
+                aptxLl.text to R.string.unlock_aptx_ll,
+            ))
+        }
         val updateCodecs = codecs.bindControls(unlock) { available ->
             bitrate.enableTree(available && lhdc.isChecked)
         }
-        val updateTuning = playbackTuningCard(hd)
+        val updateTuning = if (E2sProfile.active) softwareTuningCard() else playbackTuningCard(hd)
         val updatePriority = priorityCard()
 
-        val companionPanel = sectionCard(R.string.section_companion)
-        val statusColor = color(M.attr.colorOnSurfaceVariant)
-        val errorColor = color(androidx.appcompat.R.attr.colorError)
-        val companion = companionPanel.label("")
-        val qhsState = companionPanel.label("")
-        val measured = companionPanel.label("", attr = androidx.appcompat.R.attr.colorPrimary).apply {
-            layoutParams.width = LayoutParams.MATCH_PARENT
-            ellipsize = TextUtils.TruncateAt.END
-            fitSingleLine()
-        }
-        val actions = companionPanel.row()
-        val action = actions.rowButton(R.string.companion_install, M.attr.materialButtonTonalStyle) {
-            installCompanion()
-        }
-        val check = actions.rowButton(R.string.check_companion_update) { checkCompanionUpdate(automatic = false) }
-        val openDiagnostics = companionPanel.button(R.string.adsp_open_diagnostics) {
-            navigation.selectedItemId = R.id.nav_diagnostics
+        val updateCompanion: (Map<String, String>, Boolean) -> Unit
+        if (E2sProfile.active) {
+            updateCompanion = { _, _ -> }
+        } else {
+            val companionPanel = sectionCard(R.string.section_companion)
+            val statusColor = color(M.attr.colorOnSurfaceVariant)
+            val errorColor = color(androidx.appcompat.R.attr.colorError)
+            val companion = companionPanel.label("")
+            val qhsState = companionPanel.label("")
+            val measured = companionPanel.label("", attr = androidx.appcompat.R.attr.colorPrimary).apply {
+                layoutParams.width = LayoutParams.MATCH_PARENT
+                ellipsize = TextUtils.TruncateAt.END
+                fitSingleLine()
+            }
+            val actions = companionPanel.row()
+            val action = actions.rowButton(R.string.companion_install, M.attr.materialButtonTonalStyle) {
+                installCompanion()
+            }
+            val check = actions.rowButton(R.string.check_companion_update) { checkCompanionUpdate(automatic = false) }
+            val openDiagnostics = companionPanel.button(R.string.adsp_open_diagnostics) {
+                navigation.selectedItemId = R.id.nav_diagnostics
+            }
+
+            var requestedQhs = false
+            qhs?.setOnCheckedChangeListener { button, enable ->
+                if (enable == requestedQhs) return@setOnCheckedChangeListener
+                // 確認を取り消した場合や準備に失敗した場合は元の設定を維持する。
+                button.isChecked = requestedQhs
+                requestQhs(enable)
+            }
+            updateCompanion = { props, supported ->
+                val stage = pendingStage
+                val pending = stage?.modulePending == true
+                val state = companionInstallState(props, pending)
+                val operation = CompanionSession.operation.value
+                updateBanner?.invoke(operation, stage)
+                // 再起動待ちはバナーで案内し、ここには現在の適用状態を表示する。
+                companion.text = companionStatus(props)
+                val failed = when (SnapdragonGuard.companionState(props)) {
+                    CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED -> true
+                    else -> false
+                }
+                companion.setTextColor(if (failed) errorColor else statusColor)
+                val canManage = supported && operation == null
+                check.isEnabled = canManage
+                action.isEnabled = canManage
+                openDiagnostics.isEnabled = canManage
+                action.text = getString(state.actionLabel, bundledVersion)
+                requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage)
+                qhs?.isChecked = requestedQhs
+                qhs?.isEnabled = master.isChecked && (supported || qhs.isChecked) && operation == null
+                qhsState.text = qhsStatus(props)
+                val qhsFailed = when (SnapdragonGuard.qhsNvmState(props)) {
+                    QhsNvmState.PATCH_FAILED, QhsNvmState.UNRESOLVED_NVM, QhsNvmState.NO_METAMODULE,
+                    QhsNvmState.MOUNT_FAILED, QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED -> true
+                    QhsNvmState.ACTIVE, QhsNvmState.DISABLED -> false
+                }
+                qhsState.setTextColor(if (qhsFailed) errorColor else statusColor)
+                val last = CompanionSession.lastAdspTelemetry
+                measured.isVisible = last != null
+                measured.text = last?.let { adspSummary(it) }
+                adaptive?.isEnabled = supported && master.isChecked && operation == null
+            }
+            adaptive?.setOnCheckedChangeListener { button, on ->
+                // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
+                if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
+                val props = deviceProperties(store.snapshot())
+                if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
+                    button.isChecked = false
+                    update(store.snapshot())
+                    showCompanionWarning(SnapdragonGuard.companionState(props))
+                    return@setOnCheckedChangeListener
+                }
+                save(settings.copy(unlockAptxAdaptive = on))
+            }
         }
 
         val updateSink = sinkCard()
         appearanceCard()
 
-        var requestedQhs = false
-        qhs.setOnCheckedChangeListener { button, enable ->
-            if (enable == requestedQhs) return@setOnCheckedChangeListener
-            // 確認を取り消した場合や準備に失敗した場合は元の設定を維持する。
-            button.isChecked = requestedQhs
-            requestQhs(enable)
-        }
-        fun updateCompanion(props: Map<String, String>, supported: Boolean) {
-            val stage = pendingStage
-            val pending = stage?.modulePending == true
-            val state = companionInstallState(props, pending)
-            val operation = CompanionSession.operation.value
-            updateBanner(operation, stage)
-            // 再起動待ちはバナーで案内し、ここには現在の適用状態を表示する。
-            companion.text = companionStatus(props)
-            val failed = when (SnapdragonGuard.companionState(props)) {
-                CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED -> true
-                else -> false
-            }
-            companion.setTextColor(if (failed) errorColor else statusColor)
-            val canManage = supported && operation == null
-            check.isEnabled = canManage
-            action.isEnabled = canManage
-            openDiagnostics.isEnabled = canManage
-            action.text = getString(state.actionLabel, bundledVersion)
-            requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage)
-            qhs.isChecked = requestedQhs
-            qhs.isEnabled = master.isChecked && (supported || qhs.isChecked) && operation == null
-            qhsState.text = qhsStatus(props)
-            val qhsFailed = when (SnapdragonGuard.qhsNvmState(props)) {
-                QhsNvmState.PATCH_FAILED, QhsNvmState.UNRESOLVED_NVM, QhsNvmState.NO_METAMODULE,
-                QhsNvmState.MOUNT_FAILED, QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED -> true
-                QhsNvmState.ACTIVE, QhsNvmState.DISABLED -> false
-            }
-            qhsState.setTextColor(if (qhsFailed) errorColor else statusColor)
-            val last = CompanionSession.lastAdspTelemetry
-            measured.isVisible = last != null
-            measured.text = last?.let { adspSummary(it) }
-            adaptive.isEnabled = supported && master.isChecked && operation == null
-        }
-        adaptive.setOnCheckedChangeListener { button, on ->
-            // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
-            if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
-            val props = deviceProperties(store.snapshot())
-            if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
-                button.isChecked = false
-                update(store.snapshot())
-                showCompanionWarning(SnapdragonGuard.companionState(props))
-                return@setOnCheckedChangeListener
-            }
-            save(settings.copy(unlockAptxAdaptive = on))
-        }
-
         val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
         update = { report ->
             val known = report.updatedAt > 0
-            val supported = if (known) report.snapdragonSupported else local
-            badge.pill(if (supported) R.string.supported else R.string.status_unsupported,
+            val supported = E2sProfile.active || (if (known) report.snapdragonSupported else local)
+            badge.pill(if (E2sProfile.active) R.string.e2s_profile else if (supported) R.string.supported else R.string.status_unsupported,
                 if (supported) Tone.PRIMARY else Tone.ERROR)
             val state = report.status["state"]
             val btBlocked = state == "crash_guard"
@@ -491,6 +508,7 @@ class MainActivity : AppCompatActivity() {
             }
             val props = deviceProperties(report)
             summary.text = buildList {
+                if (E2sProfile.active && state == "signature_not_found") add(getString(R.string.e2s_mismatch))
                 if (known) {
                     add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
                     add(updated(report))
@@ -662,7 +680,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun LinearLayout.lhdcBitrateControls() {
         subheading(R.string.lhdc_bitrate_title)
-        label(getString(R.string.lhdc_bitrate_hint), M.style.TextAppearance_Material3_BodySmall)
+        label(
+            getString(if (E2sProfile.active) R.string.lhdc_bitrate_hint_e2s else R.string.lhdc_bitrate_hint),
+            M.style.TextAppearance_Material3_BodySmall,
+        )
         val group = RadioGroup(context)
         addView(group, -1, -2)
         for (bitrate in LhdcBitrate.entries) {
@@ -700,6 +721,13 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { radio.performClick() }
             }
         }
+    }
+
+    private fun softwareTuningCard(): (Boolean) -> Unit {
+        val panel = card(R.string.playback_tuning)
+        val controls = panel.childColumn()
+        controls.sbcXqControls()
+        return panel.bindControls(controls)
     }
 
     private fun playbackTuningCard(hd: MaterialSwitch): (Boolean) -> Unit {
