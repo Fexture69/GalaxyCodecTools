@@ -16,7 +16,7 @@ foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest ElfScannerTest Lhdcv
 endforeach()
 target_sources(ElfScannerTest PRIVATE ${native_dir}/ElfScanner.cpp)
 target_sources(Lhdcv5RuntimePatchTest PRIVATE ${native_dir}/Lhdcv5RuntimePatch.cpp ${native_dir}/ElfScanner.cpp)
-target_sources(LhdcSchedulerTest PRIVATE ${native_dir}/ElfScanner.cpp)
+target_sources(LhdcSchedulerTest PRIVATE ${native_dir}/Lhdcv5RuntimePatch.cpp ${native_dir}/ElfScanner.cpp)
 target_sources(AptxAdaptiveCodecTest PRIVATE ${native_dir}/AptxAdaptiveCodec.cpp)
 target_sources(AptxLlCodecTest PRIVATE ${native_dir}/AptxLlCodec.cpp)
 # プロセス内のレイアウトが一度だけ確定するため、旧 ABI は別に実行する。

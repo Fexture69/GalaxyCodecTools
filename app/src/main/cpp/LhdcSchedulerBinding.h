@@ -52,24 +52,58 @@ struct LhdcSchedulerBinding {
   static constexpr uint32_t reconfigOrig = 0x940c2410u;  // bl 0x951db0 (A2DP_CodecTypeEquals)
   static constexpr uint32_t reconfigPatch = 0x940c2226u; // bl 0x951608 (A2DP_CodecEquals)
 
-  // lhdc_enc_freq_shift total_energy accumulator (adds w8, w8, w16; str w16, [x15]; b.vs 0x3bac1c):
-  // NOPping b.vs lets total_energy wrap negative on loud frames, collapsing avg_energy to 1 and
-  // corrupting the spectral envelope. Reuse the unreachable panic block at 0x3bac1c to saturate
-  // w8 to INT32_MAX (0x7fffffff) and branch back to 0x3ba4c8.
+  // lhdc_enc_freq_shift (sub_3ba348) band-energy & total_energy saturation patch:
+  // 1) NEON band-bin accumulation (0x3ba470/0x3ba474/0x3ba47c) uses wrapping 32-bit `add`,
+  //    then 0x3ba4ac `sxtw x16, w17` + 0x3ba4b4 `smull` + 0x3ba4b8 `asr` sign-extends w17 >= 2^31
+  //    to a negative band sum. Patch to `uqadd` + `mov w16, w17` + `umull` + `lsr`.
+  // 2) Weighted band energy `x16 = (w17 * weight[b]) >> shift` exceeds INT32_MAX on loud
+  //    high-frequency 48 kHz content (e.g. 20/23 kHz -> 3.08e9..3.64e9). Truncating to `w16`
+  //    stored a negative band_energy[b] and subtracted from `w8` without setting V (bypassing
+  //    the old b.vs hook). Redirect 0x3ba4bc..0x3ba4c4 into the unreachable overflow-panic cave
+  //    at 0x3bb038..0x3bb048 (only targeted by 0x3bad98/0x3badd4, both NOPped by LHDCV5_OVF)
+  //    to clamp each band energy to [0, INT32_MAX] before storing and saturate w8 at INT32_MAX.
+  static constexpr Address freqShiftVecAdd0 = 0x3ba470;
+  static constexpr Address freqShiftVecAdd1 = 0x3ba474;
+  static constexpr Address freqShiftVecAdd2 = 0x3ba47c;
+  static constexpr Address freqShiftSxtw = 0x3ba4ac;
+  static constexpr Address freqShiftSmull = 0x3ba4b4;
+  static constexpr Address freqShiftAsr = 0x3ba4b8;
   static constexpr Address freqShiftAdd = 0x3ba4bc;
   static constexpr Address freqShiftStr = 0x3ba4c0;
   static constexpr Address freqShiftBranch = 0x3ba4c4;
-  static constexpr Address freqShiftPanic = 0x3bac1c;
-  static constexpr uint32_t freqShiftAddWord = 0x2b100108u;      // adds w8, w8, w16
-  static constexpr uint32_t freqShiftStrWord = 0xb90001f0u;      // str w16, [x15]
-  static constexpr uint32_t freqShiftBranchOrig = 0x54003ac6u;   // b.vs 0x3bac1c
+  static constexpr Address freqShiftCaveGuardA = 0x3bad98; // b.vs 0x3bb038 -> NOPped by LHDCV5_OVF
+  static constexpr Address freqShiftCaveGuardB = 0x3badd4; // b.vs 0x3bb044 -> NOPped by LHDCV5_OVF
+  static constexpr Address freqShiftCave = 0x3bb038;
+
   static constexpr uint32_t freqShiftNop = 0xd503201fu;          // nop
-  static constexpr uint32_t freqShiftPanicOrig0 = 0xb0005540u;   // adrp x0, 0xe63000
-  static constexpr uint32_t freqShiftPanicOrig1 = 0x91226000u;   // add x0, x0, #0x898
-  static constexpr uint32_t freqShiftPanicOrig2 = 0x97ffd5a7u;   // bl 0x3b02c0
-  static constexpr uint32_t freqShiftPanicPatch0 = 0x32007be8u;  // mov w8, #0x7fffffff
-  static constexpr uint32_t freqShiftPanicPatch1 = 0x17fffe2au;  // b 0x3ba4c8
-  static constexpr uint32_t freqShiftPanicPatch2 = 0xd503201fu;  // nop
+  static constexpr uint32_t freqShiftVecAdd0Orig = 0x4ea48400u;  // add v0.4s, v0.4s, v4.4s
+  static constexpr uint32_t freqShiftVecAdd0Patch = 0x6ea40c00u; // uqadd v0.4s, v0.4s, v4.4s
+  static constexpr uint32_t freqShiftVecAdd1Orig = 0x4ea58421u;  // add v1.4s, v1.4s, v5.4s
+  static constexpr uint32_t freqShiftVecAdd1Patch = 0x6ea50c21u; // uqadd v1.4s, v1.4s, v5.4s
+  static constexpr uint32_t freqShiftVecAdd2Orig = 0x4ea08420u;  // add v0.4s, v1.4s, v0.4s
+  static constexpr uint32_t freqShiftVecAdd2Patch = 0x6ea00c20u; // uqadd v0.4s, v1.4s, v0.4s
+  static constexpr uint32_t freqShiftSxtwOrig = 0x93407e30u;     // sxtw x16, w17
+  static constexpr uint32_t freqShiftSxtwPatch = 0x2a1103f0u;    // mov w16, w17
+  static constexpr uint32_t freqShiftSmullOrig = 0x9b317e10u;    // smull x16, w16, w17
+  static constexpr uint32_t freqShiftSmullPatch = 0x9bb17e10u;   // umull x16, w16, w17
+  static constexpr uint32_t freqShiftAsrOrig = 0x9ac92a10u;      // asr x16, x16, x9
+  static constexpr uint32_t freqShiftAsrPatch = 0x9ac92610u;     // lsr x16, x16, x9
+  static constexpr uint32_t freqShiftAddOrig = 0x2b100108u;      // adds w8, w8, w16
+  static constexpr uint32_t freqShiftAddPatch = 0x12b00011u;     // mov w17, #0x7fffffff
+  static constexpr uint32_t freqShiftStrOrig = 0xb90001f0u;      // str w16, [x15]
+  static constexpr uint32_t freqShiftStrPatch = 0xeb11021fu;     // cmp x16, x17
+  static constexpr uint32_t freqShiftBranchOrig = 0x54003ac6u;   // b.vs 0x3bac1c
+  static constexpr uint32_t freqShiftBranchPatch = 0x140002ddu;  // b 0x3bb038
+  static constexpr uint32_t freqShiftCaveOrig0 = 0x90005540u;    // adrp x0, 0xe63000
+  static constexpr uint32_t freqShiftCaveOrig1 = 0x911cc000u;    // add x0, x0, #0x730
+  static constexpr uint32_t freqShiftCaveOrig2 = 0x97ffd4a0u;    // bl 0x3b02c0
+  static constexpr uint32_t freqShiftCaveOrig3 = 0x90005540u;    // adrp x0, 0xe63000
+  static constexpr uint32_t freqShiftCaveOrig4 = 0x911c6000u;    // add x0, x0, #0x718
+  static constexpr uint32_t freqShiftCavePatch0 = 0x9a908230u;   // csel x16, x17, x16, hi
+  static constexpr uint32_t freqShiftCavePatch1 = 0xb90001f0u;   // str w16, [x15]
+  static constexpr uint32_t freqShiftCavePatch2 = 0x2b100108u;   // adds w8, w8, w16
+  static constexpr uint32_t freqShiftCavePatch3 = 0x1a886228u;   // csel w8, w17, w8, vs
+  static constexpr uint32_t freqShiftCavePatch4 = 0x17fffd20u;   // b 0x3ba4c8
 
   using InitEncoder = int (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
   using EnqueueCallback = bool (*)(void *, size_t, uint32_t);
@@ -260,17 +294,28 @@ inline LhdcL2capPatchResult applyLhdcReconfigPatch(
 inline bool lhdcFreqShiftSaturateLayoutMatches(const Image &image) noexcept {
   using B = LhdcSchedulerBinding;
   const B data{image.baseAddress};
-  if (!data.base || data.base > UINTPTR_MAX - B::freqShiftPanic - 16) return false;
+  if (!data.base || data.base > UINTPTR_MAX - B::freqShiftCave - 24) return false;
   const Address branchPc = data.base + B::freqShiftBranch;
   if (!image.isCode(branchPc) || !image.canRead(branchPc, 4)) return false;
   const uint32_t branchWord = data.read<uint32_t>(B::freqShiftBranch);
   if (branchWord != B::freqShiftNop && branchWord != B::freqShiftBranchOrig) return false;
   const struct { Address pc; uint32_t word; } checks[] = {
-      {B::freqShiftAdd, B::freqShiftAddWord},
-      {B::freqShiftStr, B::freqShiftStrWord},
-      {B::freqShiftPanic, B::freqShiftPanicOrig0},
-      {B::freqShiftPanic + 4, B::freqShiftPanicOrig1},
-      {B::freqShiftPanic + 8, B::freqShiftPanicOrig2},
+      {B::freqShiftVecAdd0, B::freqShiftVecAdd0Orig},
+      {B::freqShiftVecAdd1, B::freqShiftVecAdd1Orig},
+      {B::freqShiftVecAdd2, B::freqShiftVecAdd2Orig},
+      {B::freqShiftSxtw, B::freqShiftSxtwOrig},
+      {B::freqShiftSmull, B::freqShiftSmullOrig},
+      {B::freqShiftAsr, B::freqShiftAsrOrig},
+      {B::freqShiftAdd, B::freqShiftAddOrig},
+      {B::freqShiftStr, B::freqShiftStrOrig},
+      // Both branches into 0x3bb038 / 0x3bb044 must already be NOPped by LHDCV5_OVF.
+      {B::freqShiftCaveGuardA, B::freqShiftNop},
+      {B::freqShiftCaveGuardB, B::freqShiftNop},
+      {B::freqShiftCave, B::freqShiftCaveOrig0},
+      {B::freqShiftCave + 4, B::freqShiftCaveOrig1},
+      {B::freqShiftCave + 8, B::freqShiftCaveOrig2},
+      {B::freqShiftCave + 12, B::freqShiftCaveOrig3},
+      {B::freqShiftCave + 16, B::freqShiftCaveOrig4},
   };
   for (const auto &check : checks) {
     const Address pc = data.base + check.pc;
@@ -286,49 +331,68 @@ inline LhdcL2capPatchResult applyLhdcFreqShiftSaturatePatch(
   const auto pageSize = sysconf(_SC_PAGESIZE);
   if (pageSize <= 0 || !lhdcFreqShiftSaturateLayoutMatches(image))
     return {false, "invalid_target"};
-  const Address branchPc = image.baseAddress + B::freqShiftBranch;
-  const Address panicPc = image.baseAddress + B::freqShiftPanic;
-  const Address page = branchPc - branchPc % static_cast<Address>(pageSize);
-  const size_t span = (1u + (panicPc + 8 - page) / static_cast<size_t>(pageSize)) *
+  const Address firstPc = image.baseAddress + B::freqShiftVecAdd0;
+  const Address cavePc = image.baseAddress + B::freqShiftCave;
+  const Address lastEndPc = cavePc + 20;
+  const Address page = firstPc - firstPc % static_cast<Address>(pageSize);
+  const size_t span = (1u + (lastEndPc - 1u - page) / static_cast<size_t>(pageSize)) *
       static_cast<size_t>(pageSize);
   const auto rx = PROT_READ | PROT_EXEC;
   if (protect(reinterpret_cast<void *>(page), span, rx | PROT_WRITE) != 0)
     return {false, "protect_write"};
 
-  auto *p0 = reinterpret_cast<uint32_t *>(panicPc);
-  auto *p1 = reinterpret_cast<uint32_t *>(panicPc + 4);
-  auto *p2 = reinterpret_cast<uint32_t *>(panicPc + 8);
-  auto *br = reinterpret_cast<uint32_t *>(branchPc);
   const uint32_t origBr = B{image.baseAddress}.read<uint32_t>(B::freqShiftBranch);
+  struct Slot { Address off; uint32_t before; uint32_t after; };
+  // Populate unreachable cave first (indices 0..4), then patch hot loop (indices 5..13).
+  const Slot slots[] = {
+      {B::freqShiftCave, B::freqShiftCaveOrig0, B::freqShiftCavePatch0},
+      {B::freqShiftCave + 4, B::freqShiftCaveOrig1, B::freqShiftCavePatch1},
+      {B::freqShiftCave + 8, B::freqShiftCaveOrig2, B::freqShiftCavePatch2},
+      {B::freqShiftCave + 12, B::freqShiftCaveOrig3, B::freqShiftCavePatch3},
+      {B::freqShiftCave + 16, B::freqShiftCaveOrig4, B::freqShiftCavePatch4},
+      {B::freqShiftVecAdd0, B::freqShiftVecAdd0Orig, B::freqShiftVecAdd0Patch},
+      {B::freqShiftVecAdd1, B::freqShiftVecAdd1Orig, B::freqShiftVecAdd1Patch},
+      {B::freqShiftVecAdd2, B::freqShiftVecAdd2Orig, B::freqShiftVecAdd2Patch},
+      {B::freqShiftSxtw, B::freqShiftSxtwOrig, B::freqShiftSxtwPatch},
+      {B::freqShiftSmull, B::freqShiftSmullOrig, B::freqShiftSmullPatch},
+      {B::freqShiftAsr, B::freqShiftAsrOrig, B::freqShiftAsrPatch},
+      {B::freqShiftAdd, B::freqShiftAddOrig, B::freqShiftAddPatch},
+      {B::freqShiftStr, B::freqShiftStrOrig, B::freqShiftStrPatch},
+      {B::freqShiftBranch, origBr, B::freqShiftBranchPatch},
+  };
+  constexpr size_t caveCount = 5;
+  constexpr size_t totalCount = sizeof(slots) / sizeof(slots[0]);
+
   const auto swap = [](uint32_t *p, uint32_t before, uint32_t after) {
     return __atomic_compare_exchange_n(p, &before, after, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
   };
   const auto flushAll = [&] {
-    __builtin___clear_cache(reinterpret_cast<char *>(branchPc), reinterpret_cast<char *>(panicPc + 12));
+    __builtin___clear_cache(reinterpret_cast<char *>(firstPc), reinterpret_cast<char *>(lastEndPc));
   };
 
-  // Write the unreachable panic block first, flush icache, then enable b.vs -> panicPc.
+  size_t applied = 0;
   const char *error = "changed";
-  if (swap(p0, B::freqShiftPanicOrig0, B::freqShiftPanicPatch0)) {
-    if (swap(p1, B::freqShiftPanicOrig1, B::freqShiftPanicPatch1)) {
-      if (swap(p2, B::freqShiftPanicOrig2, B::freqShiftPanicPatch2)) {
-        __builtin___clear_cache(reinterpret_cast<char *>(panicPc), reinterpret_cast<char *>(panicPc + 12));
-        const bool branchOk = origBr == B::freqShiftBranchOrig ||
-            swap(br, B::freqShiftNop, B::freqShiftBranchOrig);
-        if (branchOk) {
-          flushAll();
-          if (protect(reinterpret_cast<void *>(page), span, rx) == 0)
-            return {true, "none"};
-          error = "restore_rx";
-          if (origBr != B::freqShiftBranchOrig) swap(br, B::freqShiftBranchOrig, origBr);
-        }
-        swap(p2, B::freqShiftPanicPatch2, B::freqShiftPanicOrig2);
-      }
-      swap(p1, B::freqShiftPanicPatch1, B::freqShiftPanicOrig1);
+  for (; applied < totalCount; ++applied) {
+    if (applied == caveCount) {
+      __builtin___clear_cache(reinterpret_cast<char *>(cavePc), reinterpret_cast<char *>(lastEndPc));
     }
-    swap(p0, B::freqShiftPanicPatch0, B::freqShiftPanicOrig0);
-    flushAll();
+    auto *ptr = reinterpret_cast<uint32_t *>(image.baseAddress + slots[applied].off);
+    if (!swap(ptr, slots[applied].before, slots[applied].after)) break;
   }
+
+  if (applied == totalCount) {
+    flushAll();
+    if (protect(reinterpret_cast<void *>(page), span, rx) == 0)
+      return {true, "none"};
+    error = "restore_rx";
+  }
+
+  while (applied > 0) {
+    --applied;
+    auto *ptr = reinterpret_cast<uint32_t *>(image.baseAddress + slots[applied].off);
+    swap(ptr, slots[applied].after, slots[applied].before);
+  }
+  flushAll();
   if (protect(reinterpret_cast<void *>(page), span, rx) != 0)
     error = "restore_rx";
   return {false, error};

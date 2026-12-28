@@ -577,7 +577,9 @@ void lhdcSend(uint64_t nowUs, void *context) {
     if (stream.update(nowUs, data.read<void *>(B::handle), data.read<uint32_t>(B::mode),
                       data.read<uint32_t>(B::minimum), data.read<uint32_t>(B::depth),
                       reinterpret_cast<B::GetRate>(data.base + B::getRate),
-                      reinterpret_cast<B::SetRate>(data.base + B::setRate)))
+                      reinterpret_cast<B::SetRate>(data.base + B::setRate),
+                      data.read<uint32_t>(B::maxRate),
+                      data.read<uint32_t>(B::sampleRate)))
       ++lhdcAutoChanges;
   } else {
     stream = {};
