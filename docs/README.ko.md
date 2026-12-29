@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | **한국어** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**최신 릴리스 `v0.3.41`**
+**최신 릴리스 `v0.3.42`**
 
 Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루투스 오디오 코덱을 해제·확장하고 수신 모드를 추가하는 Vector(Xposed) 모듈입니다.  
 **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, SBC XQ**를 사용하거나 Galaxy를 **블루투스 오디오 수신기(A2DP Sink)**로 활용할 수 있습니다.

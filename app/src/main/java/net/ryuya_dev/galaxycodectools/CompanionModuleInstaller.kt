@@ -2,6 +2,7 @@ package net.ryuya_dev.galaxycodectools
 
 import android.content.Context
 import android.provider.Settings
+import androidx.core.content.edit
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -63,6 +64,16 @@ internal data class QhsToggleResult(
     }
 }
 
+internal enum class LiveInstallIssue(val label: Int) {
+    LIVE_ONLY_ROOT(R.string.companion_live_only),
+    PERSISTENCE_FAILED(R.string.companion_live_unsaved);
+
+    companion object {
+        fun forBoot(saved: String, savedBoot: Int, currentBoot: Int): LiveInstallIssue? =
+            if (savedBoot == currentBoot) entries.firstOrNull { it.name == saved } else null
+    }
+}
+
 internal data class InstallResult(
     val success: Boolean,
     val output: String,
@@ -82,6 +93,12 @@ internal data class InstallResult(
     )
 
     val persistenceFailed get() = liveApplied && output.hasMarker("GCT_INSTALL_FAILED")
+    val liveIssue get() = when {
+        !liveApplied || output.hasMarker("GCT_PERSISTED") -> null
+        liveOnlyRoot -> LiveInstallIssue.LIVE_ONLY_ROOT
+        persistenceFailed -> LiveInstallIssue.PERSISTENCE_FAILED
+        else -> null
+    }
     val btFailed get() = output.hasMarker("GCT_QHS_BT_FAILED")
     val qhsApplied get() = liveApplied && output.hasMarker("GCT_QHS_ACTIVE")
 
@@ -115,17 +132,24 @@ internal fun canStageQhs(props: Map<String, String>, stage: CompanionStage?) =
     maxOf(SnapdragonGuard.companionVersionCode(props), stage?.stagedVersionCode ?: 0) >=
         SnapdragonGuard.QHS_MIN_COMPANION_VERSION_CODE
 
-internal fun qhsPreference(saved: Boolean, pending: Boolean?, state: QhsNvmState): Boolean =
-    pending ?: when (state) {
+internal fun qhsPreference(saved: Boolean, stage: CompanionStage?, props: Map<String, String>): Boolean {
+    stage?.qhsEnabled?.let { return it }
+    val state = props[SnapdragonGuard.QHS_NVM_STATE]
+    return when (SnapdragonGuard.qhsNvmState(props)) {
         QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED -> false
         QhsNvmState.ACTIVE -> true
-        else -> saved
+        // 外部で無効化された場合や未永続のまま再起動した場合は、以前の希望値を残さない。
+        else -> saved && state != "disabled" &&
+            (stage != null || SnapdragonGuard.companionActive(props) || !state.isNullOrBlank())
     }
+}
 
 internal object CompanionModuleInstaller {
     private const val ASSET = "companion/aptx_adaptive_companion.zip"
     private const val VERSION = "stagedVersionCode"
     private const val BOOT = "stagedBootCount"
+    private const val LIVE_ISSUE = "liveInstallIssue"
+    private const val LIVE_BOOT = "liveInstallBootCount"
     private const val QHS_ENABLED = "qhsEnabled"
     private const val QHS_BOOT = "qhsBootCount"
     private const val NO_METAMODULE = "stagedNoMetamoduleWarning"
@@ -146,13 +170,22 @@ internal object CompanionModuleInstaller {
         return stage.forBoot(bootCount(context), BuildConfig.COMPANION_VERSION_CODE)
     }
 
+    fun liveIssue(context: Context): LiveInstallIssue? {
+        val prefs = preferences(context)
+        val saved = prefs.getString(LIVE_ISSUE, null) ?: return null
+        val issue = LiveInstallIssue.forBoot(saved, prefs.getInt(LIVE_BOOT, Int.MIN_VALUE), bootCount(context))
+        if (issue == null) prefs.edit {
+            remove(LIVE_ISSUE)
+            remove(LIVE_BOOT)
+        }
+        return issue
+    }
+
     fun qhsRequested(context: Context, props: Map<String, String>, stage: CompanionStage?): Boolean {
         val prefs = preferences(context)
         val saved = prefs.getBoolean(QHS_ENABLED, false)
-        // 復帰を行った起動でアプリを開かなかった場合も、明示的な無効状態を反映する。
-        val requested = qhsPreference(saved && props[SnapdragonGuard.QHS_NVM_STATE] != "disabled",
-            stage?.qhsEnabled, SnapdragonGuard.qhsNvmState(props))
-        if (saved != requested) prefs.edit().putBoolean(QHS_ENABLED, requested).apply()
+        val requested = qhsPreference(saved, stage, props)
+        if (saved != requested) prefs.edit { putBoolean(QHS_ENABLED, requested) }
         return requested
     }
 
@@ -164,8 +197,10 @@ internal object CompanionModuleInstaller {
         val command = if (enabled) "qhs-on '${expectedNvmFile.orEmpty()}'" else "qhs-off"
         val result = QhsToggleResult.from(runBundled(context, command))
         if (result.success || result.btFailed) {
-            preferences(context).edit().putBoolean(QHS_ENABLED, enabled && result.success)
-                .putInt(QHS_BOOT, result.bootCountForChange(bootCount(context))).commit()
+            preferences(context).edit(commit = true) {
+                putBoolean(QHS_ENABLED, enabled && result.success)
+                putInt(QHS_BOOT, result.bootCountForChange(bootCount(context)))
+            }
         }
         return result
     }
@@ -173,20 +208,28 @@ internal object CompanionModuleInstaller {
     fun installBundled(context: Context): InstallResult {
         val result = InstallResult(runBundled(context, "apply"))
         if (result.success) {
-            val stage = result.pendingModule(BuildConfig.COMPANION_VERSION_CODE, bootCount(context))
-            val editor = preferences(context).edit()
-            if (stage == null) {
-                editor.remove(VERSION).remove(BOOT).remove(NO_METAMODULE)
-            } else {
-                editor.putInt(VERSION, stage.stagedVersionCode)
-                    .putInt(BOOT, stage.stagedBootCount)
-                    .putBoolean(NO_METAMODULE, stage.noMetamoduleWarning)
+            val boot = bootCount(context)
+            val stage = result.pendingModule(BuildConfig.COMPANION_VERSION_CODE, boot)
+            val issue = result.liveIssue
+            preferences(context).edit(commit = true) {
+                if (issue == null) {
+                    remove(LIVE_ISSUE).remove(LIVE_BOOT)
+                } else {
+                    putString(LIVE_ISSUE, issue.name).putInt(LIVE_BOOT, boot)
+                }
+                if (stage == null) {
+                    remove(VERSION).remove(BOOT).remove(NO_METAMODULE)
+                } else {
+                    putInt(VERSION, stage.stagedVersionCode)
+                    putInt(BOOT, stage.stagedBootCount)
+                    putBoolean(NO_METAMODULE, stage.noMetamoduleWarning)
+                }
+                // 旧版で予約した有効化も今回反映できた場合だけ解消し、未反映の無効化は残す。
+                if (result.btFailed || result.qhsApplied) {
+                    putBoolean(QHS_ENABLED, result.qhsApplied && !result.btFailed)
+                    putInt(QHS_BOOT, Int.MIN_VALUE)
+                }
             }
-            // 旧版で予約した有効化も今回反映できた場合だけ解消し、未反映の無効化は残す。
-            if (result.btFailed || result.qhsApplied) {
-                editor.putBoolean(QHS_ENABLED, result.qhsApplied && !result.btFailed).putInt(QHS_BOOT, Int.MIN_VALUE)
-            }
-            editor.commit()
         }
         return result
     }
@@ -253,7 +296,8 @@ internal object CompanionModuleInstaller {
                 echo GCT_LIVE_ONLY_ROOT
                 return 0
             fi
-            install_dir=$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1
+            install_dir=$(mktemp -d /data/adb/.gct-install.XXXXXX 2>/dev/null) ||
+                install_dir=$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1
             cat "$source/companion.zip" > "$install_dir/companion.zip" &&
                 (umask 022; timeout -k 5 90 "$@" "$install_dir/companion.zip" >&2) || return 1
             echo GCT_PERSISTED
@@ -327,8 +371,7 @@ internal object CompanionModuleInstaller {
                         if (keep > 0) bytes.write(buffer, 0, keep)
                     }
                 }
-            }
-            Unit
+            }.getOrDefault(Unit)
         }
 
         init {

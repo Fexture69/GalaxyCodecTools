@@ -54,6 +54,8 @@ apm_uncover() {
         apm_same_ns || return 1
     fi
     if apm_source "$patcher" "$patch_command" --is-patched "$stock" >/dev/null 2>&1; then
+        # Magic Mount の最後の一段を外すと空のファイルが露出する。
+        if file_mount "$stock" && parent_tmpfs "$stock"; then return 1; fi
         apm_file_mount && apm_source cmp -s "$stock" "$target" &&
             { apm_source umount "$stock" || apm_source umount -l "$stock"; } || return 1
     fi

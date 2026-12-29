@@ -20,6 +20,8 @@ cp module/module.prop "$MODPATH/"
 for script in customize post-fs-data service apm qhs audio live_apply uninstall; do
     sed -e "s|/data/adb|$root/adb|g" \
         -e "s|/data/local/tmp|$root/local/tmp|g" \
+        -e "s| /system/vendor ]| $root/system/vendor ]|g" \
+        -e "s| /vendor ]| $root/vendor ]|g" \
         -e "s|stock=/vendor/lib64/.*|stock=$root/stock|" \
         -e 's|system\$stock|system/target|' "module/$script.sh" > "$MODPATH/$script.sh"
 done
@@ -31,6 +33,7 @@ shift
 case "$command" in
     audio-hal)
         if [ "$1" = --verify-only ]; then
+            case "$2" in */map_files/*) echo "$2" >> "$root/verified_maps" ;; esac
             grep -q '^patched:' "$2"
         elif [ "$1" = --verify-sbc ]; then
             grep -q '^patched:[0-9]' "$2"
@@ -186,7 +189,9 @@ case "$1" in
             echo bind >> "$root/qhs_mounts"
             [ ! -f "$root/bind_failed" ] || exit 1
             mkdir -p "$GALAXY_CODEC_PROC/1"
-            echo "17 1 0:1 $4 $5 rw - ext4 /dev/data rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
+            source=$4
+            if [ -L "$MODPATH/system/vendor" ]; then source="$MODPATH/vendor/firmware/${4##*/}"; fi
+            echo "17 1 0:1 $source $5 rw - ext4 /dev/data rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
             cp "$4" "$root/init_nvm"
             exit
         fi
@@ -337,7 +342,9 @@ cp "$target" "$stock"
 cp "$target" "$root/init_stock"
 mock_process "$GALAXY_CODEC_PROC/101" "$patched"
 rm "$GALAXY_CODEC_PROC/101/maps"
+ln -s "$patched" "$GALAXY_CODEC_PROC/101/map_files/2000-3000"
 check_process 1 active verified
+[ "$(cat "$root/verified_maps")" = "$GALAXY_CODEC_PROC/101/map_files/1000-2000" ]
 
 # 同じ PID を二重に終了せず、再起動後は maps だけから別名の実装を検出する。
 mock_process "$GALAXY_CODEC_PROC/101" "$original"
@@ -545,9 +552,11 @@ check_qhs 0 pending_mount "$name"
 [ "$(cat "$MODPATH/qhs_stock.sha256")" = "$(sha256sum "$nvm")" ]
 [ "$(cat "$MODPATH/qhs_stock.build")" = system3 ]
 cp "$overlay/$name" "$root/init_nvm"
+rm -f "$root/kills"
 run_module service
 check_state 1 active
 check_qhs 1 active "$name"
+[ ! -e "$root/kills" ]
 [ ! -e "$pending" ]
 [ "$(cat "$nvm")" = nvm:1 ]
 
@@ -567,9 +576,13 @@ cp "$nvm" "$root/init_nvm"
 run_module post-fs-data
 [ "$(cat "$overlay/$name")" = qhs:2 ]
 [ "$(cat "$MODPATH/qhs_stock.sha256")" = "$(sha256sum "$nvm")" ]
-run_module service
+# 設定や制御コマンドのない環境でも、起動後の bind では稼働中の HAL を入れ替える。
+(export bt_health=stable; run_module service)
 check_qhs 1 active "$name"
 [ "$(cat "$root/qhs_mounts")" = bind ]
+[ "$(cat "$root/kills")" = 400 ]
+[ "$(cat "$root/bt_pid")" = 401 ]
+rm "$root/kills" "$root/bt_pid"
 
 # NVM の破損と生成失敗があっても音声 HAL の導入・起動を完了する。
 touch "$root/patch_error"
@@ -654,21 +667,80 @@ run_module post-fs-data
 check_qhs 0 auto_rollback
 boot_completed=1
 
+cat > "$root/bin/cmd" <<'CMD'
+#!/bin/sh
+[ "$1" = bluetooth_manager ] || exit 1
+echo "$2" >> "$root/events"
+# One UI 9 のコマンドが標準出力に書き込む実行通知を再現する。
+echo "ShellCommand: Exec $2"
+case "$2" in
+    disable)
+        touch "$root/bt_disabled"
+        [ "${ble_resident:-}" = 1 ] || rm -f "$root/bluetooth" ;;
+    enable) rm -f "$root/bt_disabled"; touch "$root/bluetooth" ;;
+    wait-for-state:STATE_OFF|wait-for-state:STATE_ON) [ "${wait_failed:-}" != 1 ] ;;
+    *) exit 1 ;;
+esac
+CMD
+cat > "$root/bin/timeout" <<'TIMEOUT'
+#!/bin/sh
+echo "$1 $4" >> "$root/timeouts"
+shift
+exec "$@"
+TIMEOUT
+cat > "$root/bin/settings" <<'SETTINGS'
+#!/bin/sh
+[ "$*" = "get global bluetooth_on" ] || exit 1
+if [ -e "$root/bt_disabled" ]; then
+    printf '0\r\n'
+else
+    printf '%s\r\n' "${bt_setting-null}"
+fi
+SETTINGS
+chmod +x "$root/bin/cmd" "$root/bin/settings" "$root/bin/timeout"
+
+# 有効な Bluetooth を復帰し、次の先行マウント時には一切再起動しない。
+echo 1 > "$flag"
+touch "$root/bluetooth"
+export bt_health=stable
+run_module post-fs-data
+run_module service
+check_qhs 1 active "$name"
+[ "$(cat "$root/kills")" = 400 ]
+[ "$(cat "$root/bt_pid")" = 401 ]
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\nenable\nwait-for-state:STATE_ON')" ]
+[ -f "$root/bluetooth" ]
+rm "$root/kills" "$root/bt_pid" "$root/events"
+run_module post-fs-data
+run_module service
+check_qhs 1 active "$name"
+[ ! -e "$root/kills" ] && [ ! -e "$root/events" ] || exit 1
+cp "$nvm" "$root/init_nvm"
+
 # 連続再起動・初回起動直後の消滅では、自分の bind を外して設定も戻す。
-export bt_health
 for bt_health in loop exit; do
-    rm -f "$root/pid_count" "$root/qhs_mounts"
+    if [ "$bt_health" = exit ]; then
+        mv "$MODPATH/system/vendor" "$MODPATH/vendor"
+        ln -s ../vendor "$MODPATH/system/vendor"
+    fi
+    rm -f "$root/pid_count" "$root/qhs_mounts" "$root/events" "$root/kills"
     echo 1 > "$flag"
     run_module post-fs-data
     run_module service
     check_state 1 active
     check_qhs 0 bt_failed "$name"
     [ "$(cat "$root/qhs_mounts")" = "$(printf 'bind\numount')" ]
+    [ "$(head -1 "$root/kills")" = 400 ]
+    [ "$(grep -c '^enable$' "$root/events")" = 2 ]
+    [ -f "$root/bluetooth" ]
     [ ! -e "$flag" ]
     [ ! -e "$pending" ]
     [ ! -e "$overlay" ]
     cmp "$nvm" "$root/init_nvm"
 done
+rm "$MODPATH/system/vendor"
+mv "$MODPATH/vendor" "$MODPATH/system/vendor"
+rm "$root/bluetooth" "$root/timeouts" "$root/events" "$root/kills"
 bt_health=off
 echo 1 > "$flag"
 run_module post-fs-data
@@ -730,7 +802,10 @@ check_qhs 1 active "$name"
 
 # HAL 非対応時も APM と QHS を独立に準備する。両方非対応なら導入しない。
 echo unsupported > "$stock"
+mkdir -p "$MODPATH/system/vendor/lib64"
 if ( . "$MODPATH/customize.sh" ) 2>/dev/null; then exit 1; fi
+[ ! -e "$MODPATH/system/vendor/lib64" ]
+[ -f "$overlay/$name" ]
 echo apm:1 > "$apm_input"
 cp "$apm_input" "$root/init_apm"
 . "$MODPATH/customize.sh"
@@ -767,6 +842,17 @@ rm "$prev/apm_stock.sha256" "$prev/apm_stock.build"
 # OTA で隠された純正 APM を init 側で取り出し、同じ起動中に再生成する。
 mkdir -p "$GALAXY_CODEC_PROC/1"
 echo "123 1 0:1 / $apm_input rw - tmpfs tmpfs rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
+# 親が tmpfs の単独マウントは、空ファイルが露出するため解除しない。
+echo "124 1 0:2 / $root rw shared:1 - tmpfs tmpfs rw" >> "$GALAXY_CODEC_PROC/1/mountinfo"
+(
+    MODDIR=$MODPATH
+    . "$MODDIR/qhs.sh"
+    . "$MODDIR/apm.sh"
+    if apm_uncover; then exit 1; fi
+    [ ! -e "$root/apm_mounts" ]
+    cmp "$root/init_apm" "$apm_file"
+)
+echo "125 1 0:3 / $root rw - ext4 /dev/data rw" >> "$GALAXY_CODEC_PROC/1/mountinfo"
 echo apm:2 > "$root/underlying_apm"
 system_fp_mock=system4
 run_module post-fs-data
@@ -885,6 +971,18 @@ run_module uninstall
 [ ! -e "$cache" ]
 [ ! -e "$pending" ]
 
+# 初回の APM 単独導入で HAL 用の空ディレクトリを残さない。
+(
+    MODPATH="$root/apm_only"
+    mkdir -p "$MODPATH/system/vendor/lib64"
+    cp -R "$root/module/bin" "$MODPATH/"
+    cp "$root/module/customize.sh" "$root/module/apm.sh" "$root/module/qhs.sh" "$MODPATH/"
+    echo unsupported > "$root/stock"
+    . "$MODPATH/customize.sh"
+    [ -f "$MODPATH/system/lib64/$apm_lib" ]
+    [ ! -e "$MODPATH/system/vendor" ]
+)
+
 # ライブ適用では、単独 bind とディレクトリ overlay を mountinfo の別エントリで再現する。
 export mountinfo="$GALAXY_CODEC_PROC/1/mountinfo"
 export live_dir="$root/adb/galaxy_codec_tools_live" fallback="$root/local/tmp/galaxy_codec_tools_live"
@@ -913,39 +1011,11 @@ echo "umount $*" >> "$root/events"
 if [ "$1" = -l ]; then shift; elif [ -e "$root/lazy" ]; then exit 1; fi
 [ -f "$1.original" ] || exit 1
 mv "$1.original" "$1"
-awk -v path="$1" '$5 != path' "$mountinfo" > "$mountinfo.tmp"
+# 多段マウントでは対象の最上段だけを外す。
+awk -v path="$1" 'NR == FNR { if ($5 == path) top=NR; next } FNR != top' \
+    "$mountinfo" "$mountinfo" > "$mountinfo.tmp"
 mv "$mountinfo.tmp" "$mountinfo"
 UMOUNT
-cat > "$root/bin/cmd" <<'CMD'
-#!/bin/sh
-[ "$1" = bluetooth_manager ] || exit 1
-echo "$2" >> "$root/events"
-# One UI 9 のコマンドが標準出力に書き込む実行通知を再現する。
-echo "ShellCommand: Exec $2"
-case "$2" in
-    disable)
-        touch "$root/bt_disabled"
-        [ "${ble_resident:-}" = 1 ] || rm -f "$root/bluetooth" ;;
-    enable) rm -f "$root/bt_disabled"; touch "$root/bluetooth" ;;
-    wait-for-state:STATE_OFF|wait-for-state:STATE_ON) [ "${wait_failed:-}" != 1 ] ;;
-    *) exit 1 ;;
-esac
-CMD
-cat > "$root/bin/timeout" <<'TIMEOUT'
-#!/bin/sh
-echo "$1 $4" >> "$root/timeouts"
-shift
-exec "$@"
-TIMEOUT
-cat > "$root/bin/settings" <<'SETTINGS'
-#!/bin/sh
-[ "$*" = "get global bluetooth_on" ] || exit 1
-if [ -e "$root/bt_disabled" ]; then
-    printf '0\r\n'
-else
-    printf '%s\r\n' "${bt_setting-null}"
-fi
-SETTINGS
 chmod +x "$root"/bin/*
 rm -f "$root/kills" "$root/events"
 rm -rf "$GALAXY_CODEC_PROC/422" "$GALAXY_CODEC_PROC/101" "$GALAXY_CODEC_PROC/202"
@@ -971,6 +1041,13 @@ live_error() {
     grep -Fxq "QHS $reason" "$root/live_error"
 }
 
+# 別ユーザーが用意した作業領域は、処理やファイル作成の前に拒否する。
+printf '#!/bin/sh\necho %s\n' "$(( $(id -u) + 1 ))" > "$root/bin/stat"
+chmod +x "$root/bin/stat"
+live_failure "" qhs-on "$name"
+[ ! -e "$live_dir/.prepared" ]
+rm "$root/bin/stat"
+
 # 無関係な同名ライブラリの利用者はそのままに、未パッチの対象だけを再起動する。
 echo stock:3 > "$stock"
 echo apm:4 > "$apm_input"
@@ -988,7 +1065,7 @@ live_ok apply
 check_state 1 active
 check_apm 1 active live_restarted_verified
 [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
-[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 38 ]
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 39 ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support")" = true ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support")" = true ]
 [ "$(cat "$root/kills")" = "$(printf '101\n411\n500')" ]
@@ -1011,6 +1088,23 @@ check_apm 1 active live_verified
 umount "$stock"
 umount "$apm_input"
 cmp "$mountinfo" "$root/shared"
+
+# 下層にファイルのマウントがあっても、自前の最上段だけを再適用・失敗時に解除する。
+echo "15 1 0:5 /lower $stock rw - ext4 /dev/data rw" >> "$mountinfo"
+cp "$mountinfo" "$root/lower"
+rm "$root/bluetooth"
+live_ok apply
+rm "$root/events"
+live_ok apply
+[ "$(grep -Fxc "umount $stock" "$root/events")" = 1 ]
+[ "$(awk -v path="$stock" '$5 == path {n++} END {print n}' "$mountinfo")" = 2 ]
+(export fail_prop=persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support; live_ok apply)
+check_state 0 mount_failed
+umount "$apm_input"
+cmp "$mountinfo" "$root/lower"
+cp "$root/shared" "$mountinfo"
+touch "$root/bluetooth"
+rm "$root/prop_errors"
 
 # root 管理ツールと /data/adb が使えず、init と同じ名前空間で直接実行する場合。
 mkdir -p "$GALAXY_CODEC_PROC/1/ns" "$GALAXY_CODEC_PROC/self/ns"
@@ -1179,14 +1273,100 @@ rm "$root/bad_mount"
 live_ok qhs-on "$name"
 touch "$root/umount_failed"
 live_error "detach_file failed ($nvm)" qhs-off
+[ "$(cat "$flag")" = 1 ]
+check_qhs 1 active "$name"
+cmp "$nvm" "$update/vendor/firmware/$name"
 rm "$root/umount_failed"
 live_ok qhs-off
 [ "$(cat "$nvm")" = nvm:3 ]
+live_ok qhs-on "$name"
+echo invalid > "$nvm.original"
+live_error "compatibility check failed ($nvm)" qhs-off
+[ "$(cat "$flag")" = 1 ]
+[ -f "$update/vendor/firmware/$name" ]
+echo nvm:3 > "$nvm"
+live_ok qhs-off
+[ ! -e "$flag" ]
 umount "$stock"
 umount "$apm_input"
 cmp "$mountinfo" "$root/shared"
 rm -rf "$prev" "$update"
+
+# 別の名前空間で init を確認できなければ、導入先がある場合だけ次回の変更を予約する。
+rm "$GALAXY_CODEC_PROC/self/ns/mnt"
+ln -s 'mnt:[99]' "$GALAXY_CODEC_PROC/self/ns/mnt"
+touch "$root/no_ns"
+rm -f "$root/events" "$root/kills"
+live_failure "" qhs-on "$name"
+live_failure "" qhs-off
+mkdir -p "$root/system" "$root/vendor"
+ln -s ../vendor "$root/system/vendor"
+for module in "$update" "$prev"; do
+    mkdir -p "$module/system/lib64"
+    live_failure "" apply
+    live_failure GCT_QHS_UNRESOLVED qhs-on wrong.name
+    echo signed > "$nvm"
+    live_failure GCT_QHS_INCOMPATIBLE qhs-on "$name"
+    [ ! -e "$flag" ]
+    echo nvm:3 > "$nvm"
+    [ "$(run_live qhs-on "$name")" = GCT_NEEDS_REBOOT ]
+    [ "$(cat "$flag")" = 1 ]
+    [ "$(readlink "$module/system/vendor")" = ../vendor ]
+    [ "$(cat "$module/vendor/firmware/$name")" = qhs:3 ]
+    grep -Fxq "u:object_r:vendor_file:s0 $module/vendor" "$root/contexts"
+    [ ! -e "$live_dir/.prepared" ]
+    [ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
+    [ ! -e "$flag" ]
+    [ ! -e "$module/vendor/firmware" ]
+    [ "$(cat "$nvm")" = nvm:3 ]
+    check_qhs 0 disabled "$name"
+    cmp "$mountinfo" "$root/shared"
+    [ ! -e "$root/events" ] && [ ! -e "$root/kills" ] || exit 1
+    rm -rf "$module"
+done
+rm "$root/no_ns" "$root/system/vendor" "$GALAXY_CODEC_PROC/self/ns/mnt"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/self/ns/mnt"
 mv "$root/previous_module" "$prev"
+
+# 親が tmpfs の単独マウントを外すと、下にある空ファイルが露出する。
+echo "12 1 0:4 / $GALAXY_CODEC_QHS_FW_DIR rw shared:1 - tmpfs tmpfs rw" >> "$mountinfo"
+echo "13 1 0:5 / $root rw - ext4 /dev/data rw" >> "$mountinfo"
+echo "14 1 0:5 /lower $nvm rw - ext4 /dev/data rw" >> "$mountinfo"
+echo qhs:3 > "$nvm"
+: > "$nvm.original"
+cp "$mountinfo" "$root/lower"
+echo 1 > "$flag"
+resetprop debug.galaxycodectools.qhs_nvm 1
+[ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
+[ ! -e "$flag" ]
+[ "$(cat "$nvm")" = qhs:3 ]
+cmp "$mountinfo" "$root/lower"
+[ ! -e "$root/events" ] && [ ! -e "$root/kills" ] || exit 1
+rm "$nvm.original"
+
+# 同じ親で二段なら自前の最上段を外せる。参照元の省略や下層との一致は許さない。
+echo nvm:3 > "$nvm"
+touch "$root/bad_mount"
+live_error "mount verification failed ($nvm)" qhs-on "$name"
+rm "$root/bad_mount"
+cmp "$mountinfo" "$root/lower"
+[ "$(cat "$nvm")" = nvm:3 ]
+live_ok qhs-on "$name"
+(
+    MODDIR=$MODPATH
+    . "$MODDIR/qhs.sh"
+    if file_mount "$nvm" || file_mount "$nvm" /lower; then exit 1; fi
+    file_mount "$nvm" "$live_dir/$name"
+    file_mount "$nvm" "/data$live_dir/$name"
+)
+echo qhs:lower > "$nvm.original"
+[ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
+[ "$(cat "$nvm")" = qhs:lower ]
+[ ! -e "$flag" ]
+cmp "$mountinfo" "$root/lower"
+cp "$root/shared" "$mountinfo"
+echo nvm:3 > "$nvm"
+live_ok qhs-off
 
 # 名前と互換性を確認するまでは、フラグも稼働中の Bluetooth も変更しない。
 rm -f "$root/events"

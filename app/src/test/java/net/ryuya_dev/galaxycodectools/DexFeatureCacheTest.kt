@@ -6,17 +6,17 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DexFeatureCacheTest {
-    @Test fun generationIncludesEveryHostAndModuleInput() {
+    @Test fun generationTracksHostAndQueryInsteadOfModuleRelease() {
         val apks = listOf("/split.apk:2:30", "/base.apk:10:20")
         fun key(
-            feature: String = "dialog", schema: Int = 1, module: Int = 10, sdk: Int = 37,
+            feature: String = "dialog", schema: Int = 1, query: Int = DexFeatureCache.QUERY_VERSION, sdk: Int = 37,
             fingerprint: String = "fp", version: Long = 21, updated: Long = 34, specs: List<String> = apks,
-        ) = DexFeatureCache.buildKey(feature, schema, module, sdk, fingerprint, version, updated, specs)
+        ) = DexFeatureCache.buildKey(feature, schema, query, sdk, fingerprint, version, updated, specs)
 
-        assertEquals("dialog|1|10|37|fp|21|34|/base.apk:10:20,/split.apk:2:30", key())
+        assertEquals("dialog|1|2|37|fp|21|34|/base.apk:10:20,/split.apk:2:30", key())
         assertEquals(key(), key(specs = apks.reversed()))
         for (other in listOf(
-            key(feature = "a2dp"), key(schema = 2), key(module = 11), key(sdk = 38),
+            key(feature = "a2dp"), key(schema = 2), key(query = DexFeatureCache.QUERY_VERSION + 1), key(sdk = 38),
             key(fingerprint = "other"), key(version = 22), key(updated = 35), key(specs = apks.drop(1)),
             key(specs = apks.drop(1) + "/split.apk:3:30"), key(specs = apks.drop(1) + "/split.apk:2:31"),
             key(specs = apks.drop(1) + "/other.apk:2:30"),

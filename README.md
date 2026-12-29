@@ -2,7 +2,7 @@
 
 **日本語** | [English](README.en.md) | [한국어](docs/README.ko.md) | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-TW.md) | [Русский](docs/README.ru.md) | [Português (BR)](docs/README.pt-BR.md) | [Bahasa Indonesia](docs/README.id.md) | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md)
 
-**最新版 `v0.3.41`**
+**最新版 `v0.3.42`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus / SBC XQ** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。

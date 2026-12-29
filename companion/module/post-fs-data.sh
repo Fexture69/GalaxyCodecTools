@@ -102,10 +102,11 @@ prepare_apm() (
 )
 
 prepare_qhs() (
-    . "$MODDIR/qhs.sh"
     qhs_post
 )
 
 prepare_hal || true
+# APM と QHS の両方で、単独マウントと親の tmpfs を同じ手順で判定する。
+. "$MODDIR/qhs.sh" || exit 1
 prepare_apm || true
 prepare_qhs || true

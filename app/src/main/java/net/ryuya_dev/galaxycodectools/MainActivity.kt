@@ -1528,7 +1528,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         if (CompanionSession.operation.value != null) return
         if (automatic && state != CompanionInstallState.OUTDATED) return
-        if (!force && state.requiresConfirmation) {
+        if (!force && state.requiresConfirmation(CompanionModuleInstaller.liveIssue(this))) {
             MaterialAlertDialogBuilder(this)
                 .setTitle(getString(R.string.companion_confirm_reinstall, bundledVersion))
                 .setNegativeButton(android.R.string.cancel, null)
@@ -1781,7 +1781,7 @@ class MainActivity : AppCompatActivity() {
             0 -> getString(R.string.companion_unknown_version)
             else -> getString(R.string.companion_version_code, code)
         }
-        return when (SnapdragonGuard.companionState(props)) {
+        val status = when (SnapdragonGuard.companionState(props)) {
             CompanionState.ACTIVE_R22 -> getString(R.string.companion_active_r22, version)
             CompanionState.ACTIVE -> getString(R.string.companion_active, version)
             CompanionState.NO_METAMODULE -> getString(R.string.companion_no_metamodule)
@@ -1789,6 +1789,8 @@ class MainActivity : AppCompatActivity() {
             CompanionState.PATCH_FAILED -> getString(R.string.companion_patch_failed)
             CompanionState.INACTIVE -> getString(R.string.companion_missing)
         }
+        val issue = CompanionModuleInstaller.liveIssue(this) ?: return status
+        return "$status\n${getString(issue.label)}"
     }
 
     private val AdspTelemetrySnapshot.isLosslessState12: Boolean
@@ -2264,11 +2266,7 @@ private enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, BT_R
 
 internal fun InstallResult.liveMessageLabels(): List<Int> = buildList {
     if (!liveApplied) return@buildList
-    add(when {
-        liveOnlyRoot -> R.string.companion_live_only
-        persistenceFailed -> R.string.companion_live_unsaved
-        else -> R.string.companion_live_applied
-    })
+    add(liveIssue?.label ?: R.string.companion_live_applied)
     if (btFailed) add(R.string.qhs_live_rollback)
     if (noMetamoduleWarning) add(R.string.companion_metamodule_warning)
 }
@@ -2279,7 +2277,7 @@ internal enum class CompanionInstallState(val actionLabel: Int) {
     CURRENT(R.string.companion_reinstall),
     PENDING(R.string.companion_reinstall);
 
-    val requiresConfirmation get() = this == CURRENT || this == PENDING
+    fun requiresConfirmation(issue: LiveInstallIssue?) = issue == null && (this == CURRENT || this == PENDING)
 }
 
 internal fun companionInstallState(props: Map<String, String>, pendingReboot: Boolean) = when {

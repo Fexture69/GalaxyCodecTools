@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | **Português (BR)** | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**Versão mais recente `v0.3.41`**
+**Versão mais recente `v0.3.42`**
 
 Um módulo Vector (Xposed) para dispositivos Samsung Galaxy com Snapdragon que desbloqueia e expande codecs de áudio Bluetooth restritos e adiciona modo receptor.  
 Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transforme seu Galaxy em um **receptor de áudio Bluetooth (A2DP Sink)**.

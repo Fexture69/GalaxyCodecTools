@@ -102,8 +102,8 @@ class ConfigProvider : ContentProvider() {
             }
             val key = extras?.getString(DexFeatureCache.KEY) ?: return null
             if (features != null && features.none { key.startsWith("$it|") }) throw SecurityException("UID $uid")
-            // 更新中に旧モジュールの解析結果が新世代を追い出さないようにする。
-            if (key.split('|', limit = 4).getOrNull(2) != BuildConfig.VERSION_CODE.toString()) return null
+            // 古い探索条件の解析結果が新世代を追い出さないようにする。
+            if (key.split('|', limit = 4).getOrNull(2) != DexFeatureCache.QUERY_VERSION.toString()) return null
             if (method == DexFeatureCache.METHOD_READ) return Bundle().apply {
                 putString(DexFeatureCache.DATA, dexCache.getString(key, null))
             }

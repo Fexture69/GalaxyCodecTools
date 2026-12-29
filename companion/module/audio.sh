@@ -43,6 +43,7 @@ check_mapping() {
         fi
         "$patcher" "$patch_command" --verify-only "$entry" >/dev/null 2>&1 || continue
         mapping=verified
+        return
     done
 }
 

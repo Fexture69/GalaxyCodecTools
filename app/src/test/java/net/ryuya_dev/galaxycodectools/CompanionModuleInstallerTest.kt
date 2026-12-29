@@ -109,6 +109,14 @@ class CompanionModuleInstallerTest {
         }
     }
 
+    @Test fun installPrefersPrivateDirectoryAndFallsBackOnlyWhenCreationFails() {
+        val command = CompanionModuleInstaller.bundleCommand(File("companion"), "apply")
+        val attempts = command.substringAfter("install_module() {").substringBefore("cat \"\$source/companion.zip")
+        assertTrue(attempts.replace(Regex("\\s+"), " ").contains(
+            "install_dir=\$(mktemp -d /data/adb/.gct-install.XXXXXX 2>/dev/null) || " +
+                "install_dir=\$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1"))
+    }
+
     @Test fun liveExtractionUsesOnlyKnownFilesAndRejectsAnIncompleteBundle() {
         val root = Files.createTempDirectory("companion-test").toFile()
         try {

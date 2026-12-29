@@ -56,7 +56,7 @@ internal class DexFeatureCache(
             val file = File(path)
             "$path:${file.length()}:${file.lastModified()}"
         }
-        return buildKey(feature, SCHEMA_VERSION, BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT,
+        return buildKey(feature, SCHEMA_VERSION, QUERY_VERSION, Build.VERSION.SDK_INT,
             Build.FINGERPRINT, pkg.longVersionCode, pkg.lastUpdateTime, specs)
     }
 
@@ -160,6 +160,8 @@ internal class DexFeatureCache(
         const val BLUETOOTH_DEOPT = "bluetooth_deopt"
         const val SETTINGS_DEOPT = "settings_deopt"
         private const val SCHEMA_VERSION = 1
+        // アプリ更新をまたいで結果を再利用し、探索条件が変わったときだけ上げる。
+        const val QUERY_VERSION = 2
         private const val MAX_ENTRIES = 32
         @Volatile private var moduleInfo: ApplicationInfo? = null
         private var loaded = false
@@ -177,9 +179,9 @@ internal class DexFeatureCache(
         }
 
         fun buildKey(
-            feature: String, schemaVersion: Int, moduleVersion: Int, sdkInt: Int, fingerprint: String,
+            feature: String, schemaVersion: Int, queryVersion: Int, sdkInt: Int, fingerprint: String,
             hostVersionCode: Long, hostLastUpdateTime: Long, apkSpecs: List<String>,
-        ): String = "$feature|$schemaVersion|$moduleVersion|$sdkInt|$fingerprint|$hostVersionCode|" +
+        ): String = "$feature|$schemaVersion|$queryVersion|$sdkInt|$fingerprint|$hostVersionCode|" +
             "$hostLastUpdateTime|${apkSpecs.sorted().joinToString(",")}"
 
         // 区切り文字を含むシンボルも往復できるよう、各要素を個別に符号化する。

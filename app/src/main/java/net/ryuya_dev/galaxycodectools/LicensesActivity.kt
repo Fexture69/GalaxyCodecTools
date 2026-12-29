@@ -260,6 +260,9 @@ class LicensesActivity : AppCompatActivity() {
         },
         LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",
             getString(R.string.compile_only)) { readAsset("apache.txt") },
+        LicenseEntry("io.github.libxposed:service", "libxposed service", "Apache-2.0", "102.0.0") {
+            readAsset("apache.txt")
+        },
         LicenseEntry("libc++", "LLVM libc++", "Apache-2.0 + LLVM") { readAsset("libcxx.txt") },
     )
 

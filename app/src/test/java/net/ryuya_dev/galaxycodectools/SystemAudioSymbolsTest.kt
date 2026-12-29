@@ -8,6 +8,8 @@ import android.util.Pair as AndroidPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Executable
@@ -362,6 +364,21 @@ class SystemAudioSymbolsTest {
             assertNull(candidate.a2dpRecovery())
             assertEquals(2, candidate.configChanges().size)
         }
+    }
+
+    @Test fun routeUpdatePreservesFrameworkExceptionAndResultEvenWhenMicCleanupFails() {
+        val failure = IllegalStateException("純正の経路更新に失敗")
+        val ready = mutableListOf<Boolean>()
+        var calls = 0
+        fun route(proceed: () -> Any?) = interceptRouteUpdate({ calls++; proceed() }) {
+            ready.add(it)
+            error("マイクの再設定に失敗")
+        }
+        assertSame(failure, assertThrows(IllegalStateException::class.java) { route { throw failure } })
+        val result = Any()
+        assertSame(result, route { result })
+        assertEquals(listOf(false, true), ready)
+        assertEquals(2, calls)
     }
 
     @Test fun onlyAnActualZeroFromTheOutermostChangeCanRequestRecovery() {
