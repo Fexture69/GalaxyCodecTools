@@ -25,6 +25,7 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.divider.MaterialDivider
 import com.google.android.material.snackbar.Snackbar
+import net.ryuya_dev.galaxycodectools.LicensesActivity.LicenseEntry
 import java.io.IOException
 
 class LicensesActivity : AppCompatActivity() {
@@ -62,7 +63,7 @@ class LicensesActivity : AppCompatActivity() {
         }
         ViewCompat.requestApplyInsets(root)
         query = state?.getString("query").orEmpty()
-        val libraries = catalog()
+        val libraries = licenseCatalog(getString(R.string.compile_only), ::readAsset)
         val references = credits()
         val selected = intent.getStringExtra("license_id")
         if (selected == null) {
@@ -246,26 +247,6 @@ class LicensesActivity : AppCompatActivity() {
             license.contains(term, true) || version.contains(term, true) || note.contains(term, true)
     }
 
-    private fun catalog() = listOf(
-        LicenseEntry("androidx", "AndroidX", "Apache-2.0") { readAsset("apache.txt") },
-        LicenseEntry("com.google.android.material:material", "Material Components", "Apache-2.0", "1.14.0") {
-            readAsset("apache.txt")
-        },
-        LicenseEntry("org.luckypray:dexkit", "DexKit", "Apache-2.0", "2.3.1") { readAsset("apache.txt") },
-        LicenseEntry("org.jetbrains.kotlin:kotlin-stdlib", "Kotlin", "Apache-2.0", "2.5.0") {
-            readAsset("kotlin.txt")
-        },
-        LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.2") {
-            readAsset("xposed-runtime-kit.txt")
-        },
-        LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",
-            getString(R.string.compile_only)) { readAsset("apache.txt") },
-        LicenseEntry("io.github.libxposed:service", "libxposed service", "Apache-2.0", "102.0.0") {
-            readAsset("apache.txt")
-        },
-        LicenseEntry("libc++", "LLVM libc++", "Apache-2.0 + LLVM") { readAsset("libcxx.txt") },
-    )
-
     private fun credits(): List<LicenseEntry> {
         fun credit(author: String, @StringRes note: Int, @StringRes body: Int) = LicenseEntry(
             id = author,
@@ -280,3 +261,28 @@ class LicensesActivity : AppCompatActivity() {
         )
     }
 }
+
+internal fun licenseCatalog(compileOnlyNote: String, readAsset: (String) -> String) = listOf(
+    LicenseEntry("androidx", "AndroidX", "Apache-2.0") { readAsset("apache.txt") },
+    LicenseEntry("com.google.android.material:material", "Material Components", "Apache-2.0", "1.14.0") {
+        readAsset("apache.txt")
+    },
+    LicenseEntry("org.luckypray:dexkit", "DexKit", "LGPL-3.0 / Apache-2.0", "2.3.1") {
+        readAsset("dexkit.txt")
+    },
+    LicenseEntry("com.google.flatbuffers:flatbuffers-java", "FlatBuffers", "Apache-2.0", "23.5.26") {
+        readAsset("apache.txt")
+    },
+    LicenseEntry("org.jetbrains.kotlin:kotlin-stdlib", "Kotlin", "Apache-2.0", "2.5.0") {
+        readAsset("kotlin.txt")
+    },
+    LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.2") {
+        readAsset("xposed-runtime-kit.txt")
+    },
+    LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",
+        compileOnlyNote) { readAsset("apache.txt") },
+    LicenseEntry("io.github.libxposed:service", "libxposed service", "Apache-2.0", "102.0.0") {
+        readAsset("apache.txt")
+    },
+    LicenseEntry("libc++", "LLVM libc++", "Apache-2.0 + LLVM") { readAsset("libcxx.txt") },
+)
