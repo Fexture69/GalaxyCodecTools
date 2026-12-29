@@ -44,6 +44,7 @@ internal data class QhsToggleResult(
     val rootDenied: Boolean = false,
     val liveApplied: Boolean = false,
     val btFailed: Boolean = false,
+    val output: String = "",
 ) {
     fun bootCountForChange(current: Int) = if (success && !liveApplied) current else Int.MIN_VALUE
 
@@ -56,6 +57,7 @@ internal data class QhsToggleResult(
             return QhsToggleResult(
                 success, result.output.hasMarker("GCT_QHS_INCOMPATIBLE"), result.output.hasMarker("GCT_QHS_UNRESOLVED"),
                 result.rootDenied, liveApplied = success && live, btFailed = failed,
+                output = result.output,
             )
         }
     }

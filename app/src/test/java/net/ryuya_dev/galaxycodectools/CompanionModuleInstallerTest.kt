@@ -72,16 +72,26 @@ class CompanionModuleInstallerTest {
 
     @Test fun qhsRequiresAnExplicitSuccessfulOutcomeAndDetectsRollback() {
         fun parse(output: String, status: Boolean = true) = QhsToggleResult.from(RootResult(status, output))
-        assertEquals(QhsToggleResult(true, liveApplied = true), parse("log\nGCT_LIVE_APPLIED"))
-        assertEquals(QhsToggleResult(true), parse("GCT_NEEDS_REBOOT"))
-        assertEquals(QhsToggleResult(false, btFailed = true), parse("GCT_QHS_BT_FAILED", false))
-        assertEquals(QhsToggleResult(false, incompatibleNvm = true), parse("GCT_QHS_INCOMPATIBLE", false))
-        assertEquals(QhsToggleResult(false, unresolvedNvm = true), parse("GCT_QHS_UNRESOLVED", false))
+        fun check(output: String, expected: QhsToggleResult) {
+            assertEquals(expected.copy(output = output), parse(output, expected.success))
+        }
+        check("log\nGCT_LIVE_APPLIED", QhsToggleResult(true, liveApplied = true))
+        check("GCT_NEEDS_REBOOT", QhsToggleResult(true))
+        check("GCT_QHS_BT_FAILED", QhsToggleResult(false, btFailed = true))
+        check("GCT_QHS_INCOMPATIBLE", QhsToggleResult(false, incompatibleNvm = true))
+        check("GCT_QHS_UNRESOLVED", QhsToggleResult(false, unresolvedNvm = true))
         assertFalse(parse("GCT_LIVE_APPLIED\nGCT_QHS_BT_FAILED").success)
         assertFalse(parse("GCT_NEEDS_REBOOT", false).success)
         assertFalse(parse("GCT_LIVE_APPLIED_suffix").success)
         assertFalse(parse("").success)
         assertTrue(QhsToggleResult.from(RootResult(false, "Denied", true)).rootDenied)
+    }
+
+    @Test fun qhsPreservesDiagnosticsWithoutAnOutcomeMarker() {
+        val output = "QHS persist_qhs failed (modules_update)\nQHS clear_qhs failed"
+        assertEquals(QhsToggleResult(false, output = output), QhsToggleResult.from(RootResult(false, output)))
+        assertEquals(QhsToggleResult(false, rootDenied = true, output = "Denied"),
+            QhsToggleResult.from(RootResult(false, "Denied", rootDenied = true)))
     }
 
     @Test fun liveDirectoriesRejectLinksAndCheckRootOwnershipBeforeRepairingPermissions() {

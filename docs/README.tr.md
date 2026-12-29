@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | **Türkçe** | [Español](README.es.md)
 
-**Son sürüm `v0.3.40`**
+**Son sürüm `v0.3.41`**
 
 Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodeklerinin kilidini açan, genişleten ve alıcı modu ekleyen bir Vector (Xposed) modülüdür.  
 **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus ve SBC XQ** kodeklerini kullanın veya Galaxy cihazınızı bir **Bluetooth ses alıcısına (A2DP Sink)** dönüştürün.

@@ -435,10 +435,61 @@ if enable_qhs "$name"; then exit 1; fi
 [ ! -e "$flag" ]
 echo nvm:1 > "$nvm"
 if enable_qhs wrong.name; then exit 1; fi
-enable_qhs "$name"
+(umask 077; enable_qhs "$name")
 [ "$(cat "$flag")" = 1 ]
 [ "$(cat "$cache")" = "$name" ]
 [ "$(cat "$overlay/$name")" = qhs:1 ]
+for dir in "$MODPATH/system" "$MODPATH/system/vendor" "$overlay"; do
+    [ "$(LC_ALL=C ls -ld "$dir" | cut -c1-10)" = drwxr-xr-x ]
+done
+grep -Fxq "u:object_r:vendor_firmware_file:s0 $overlay" "$root/contexts"
+
+# モジュール内の実ディレクトリを指す既知のリンクだけを許可し、外部のファイルや権限を変更しない。
+(
+    MODDIR="$root/link_test"
+    . "$MODPATH/qhs.sh"
+    qhs_patcher="$MODPATH/bin/codec_patcher"
+    qhs_name=$name
+    qhs_source
+    outside="$root/outside"
+    mkdir -p "$MODDIR/system" "$MODDIR/vendor" "$outside/firmware"
+    echo original > "$outside/firmware/$name"
+    chmod 0700 "$outside" "$outside/firmware"
+    reject_tree() {
+        if qhs_safe_tree "$MODDIR" || qhs_stage || qhs_clear_overlay "$MODDIR"; then exit 1; fi
+        [ "$(cat "$outside/firmware/$name")" = original ]
+        [ "$(LC_ALL=C ls -ld "$outside" | cut -c1-10)" = drwx------ ]
+        [ "$(LC_ALL=C ls -ld "$outside/firmware" | cut -c1-10)" = drwx------ ]
+    }
+    for link in ../vendor ./../vendor "$MODDIR/vendor"; do
+        ln -s "$link" "$MODDIR/system/vendor"
+        qhs_safe_tree "$MODDIR"
+        rm "$MODDIR/system/vendor"
+    done
+    # コマンド置換でリンク先の末尾の改行が消える場合も完全一致にしない。
+    for link in ../../outside "$outside" ../../vendor ../vendor/ "../vendor
+"; do
+        ln -s "$link" "$MODDIR/system/vendor"
+        reject_tree
+        rm "$MODDIR/system/vendor"
+    done
+    rmdir "$MODDIR/vendor"
+    ln -s ../vendor "$MODDIR/system/vendor"
+    reject_tree
+    for link in "$outside" ./system/vendor; do
+        ln -s "$link" "$MODDIR/vendor"
+        reject_tree
+        rm "$MODDIR/vendor"
+    done
+    rm "$MODDIR/system/vendor"
+    rmdir "$MODDIR/system"
+    ln -s "$outside" "$MODDIR/system"
+    reject_tree
+    rm "$MODDIR/system"
+    rmdir "$MODDIR"
+    ln -s "$outside" "$MODDIR"
+    reject_tree
+)
 
 # 設定直後は次回起動用のファイルを残し、純正の NVM に bind しない。
 qhs_prop="$props.debug.galaxycodectools.qhs_nvm"
@@ -850,6 +901,7 @@ case "$4" in "$root/stock"|"$GALAXY_CODEC_APM_STOCK"|"$nvm") ;; *) exit 1 ;; esa
 [ ! -e "$4.original" ] && [ ! -e "$root/bind_failed" ] || exit 1
 cp "$4" "$4.original"
 cp "$3" "$4"
+if [ -e "$root/bad_mount" ]; then echo invalid > "$4"; fi
 echo "20 1 0:1 $3 $4 rw - ext4 /dev/data rw" >> "$mountinfo"
 echo "bind $4" >> "$root/events"
 MOUNT
@@ -857,6 +909,7 @@ cat > "$root/bin/umount" <<'UMOUNT'
 #!/bin/sh
 set -eu
 echo "umount $*" >> "$root/events"
+[ ! -e "$root/umount_failed" ] || exit 1
 if [ "$1" = -l ]; then shift; elif [ -e "$root/lazy" ]; then exit 1; fi
 [ -f "$1.original" ] || exit 1
 mv "$1.original" "$1"
@@ -911,6 +964,12 @@ live_failure() {
     if output=$(run_live "$@"); then exit 1; fi
     [ "$output" = "$marker" ] || exit 1
 }
+live_error() {
+    reason=$1
+    shift
+    live_failure "" "$@" 2>"$root/live_error"
+    grep -Fxq "QHS $reason" "$root/live_error"
+}
 
 # 無関係な同名ライブラリの利用者はそのままに、未パッチの対象だけを再起動する。
 echo stock:3 > "$stock"
@@ -929,7 +988,7 @@ live_ok apply
 check_state 1 active
 check_apm 1 active live_restarted_verified
 [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
-[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 37 ]
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 38 ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support")" = true ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support")" = true ]
 [ "$(cat "$root/kills")" = "$(printf '101\n411\n500')" ]
@@ -1053,6 +1112,82 @@ rm "$root/probes" "$root/kills" "$root/bluetooth"
 umount "$stock"
 echo apm:4 > "$apm_input"
 
+# KSU の新規導入直後は更新先だけが本体で、初回起動までは現行側に管理用の二つのファイルしかない。
+update="$root/adb/modules_update/galaxy_codec_tools_aptx_adaptive"
+mv "$prev" "$root/previous_module"
+mkdir -p "$prev" "$update/system/vendor/lib64"
+cp "$MODPATH/module.prop" "$prev/"
+touch "$prev/update"
+cp "$MODPATH/module.prop" "$MODPATH/qhs.sh" "$update/"
+cp "$patched" "$update/system/vendor/lib64/$library"
+mv "$update/system/vendor" "$update/vendor"
+ln -sf ../vendor "$update/system/vendor"
+chmod 0700 "$update/system" "$update/vendor"
+live_ok apply
+[ "$output" = GCT_LIVE_APPLIED ]
+check_state 1 active
+[ ! -e "$flag" ]
+live_ok qhs-on "$name"
+[ "$output" = GCT_LIVE_APPLIED ]
+check_qhs 1 active "$name"
+[ "$(cat "$flag")" = 1 ]
+[ "$(cat "$update/vendor/firmware/$name")" = qhs:3 ]
+cmp "$nvm" "$update/system/vendor/firmware/$name"
+for dir in "$update/system" "$update/vendor" "$update/vendor/firmware"; do
+    [ "$(LC_ALL=C ls -ld "$dir" | cut -c1-10)" = drwxr-xr-x ]
+done
+grep -Fxq "u:object_r:vendor_firmware_file:s0 $update/system/vendor/firmware" "$root/contexts"
+[ "$(LC_ALL=C ls -A "$prev")" = "$(printf 'module.prop\nupdate')" ]
+live_ok qhs-off
+[ "$output" = GCT_LIVE_APPLIED ]
+check_qhs 0 disabled "$name"
+[ ! -e "$flag" ]
+[ ! -e "$update/vendor/firmware" ]
+[ "$(readlink "$update/system/vendor")" = ../vendor ]
+cmp "$patched" "$update/vendor/lib64/$library"
+[ ! -e "$prev/system" ]
+
+# 起動済みの本体があれば両側に保存し、正規リンク経由でも同じ内容の単独マウントを解除できる。
+cp "$MODPATH/qhs.sh" "$prev/"
+live_ok qhs-on "$name"
+cmp "$nvm" "$prev/system/vendor/firmware/$name"
+cmp "$nvm" "$update/vendor/firmware/$name"
+(
+    MODDIR=$update
+    . "$MODDIR/qhs.sh"
+    qhs_detach "$name"
+)
+[ "$(cat "$nvm")" = nvm:3 ]
+live_ok qhs-off
+
+# マーカーのない失敗は標準エラーに処理名を残し、失敗後にも解除をやり直せる。
+touch "$root/patch_error"
+live_error "prepare_file failed ($nvm)" qhs-on "$name"
+rm "$root/patch_error"
+rm "$update/system/vendor"
+ln -s "$root/outside" "$update/system/vendor"
+live_error "persist_qhs failed ($update)" qhs-on "$name"
+live_error "clear_qhs failed" qhs-off
+[ "$(cat "$root/outside/firmware/$name")" = original ]
+rm "$update/system/vendor"
+ln -s ../vendor "$update/system/vendor"
+touch "$root/bad_mount"
+live_error "mount verification failed ($nvm)" qhs-on "$name"
+rm "$root/bad_mount"
+[ "$(cat "$nvm")" = nvm:3 ]
+[ ! -e "$flag" ]
+live_ok qhs-on "$name"
+touch "$root/umount_failed"
+live_error "detach_file failed ($nvm)" qhs-off
+rm "$root/umount_failed"
+live_ok qhs-off
+[ "$(cat "$nvm")" = nvm:3 ]
+umount "$stock"
+umount "$apm_input"
+cmp "$mountinfo" "$root/shared"
+rm -rf "$prev" "$update"
+mv "$root/previous_module" "$prev"
+
 # 名前と互換性を確認するまでは、フラグも稼働中の Bluetooth も変更しない。
 rm -f "$root/events"
 live_failure GCT_QHS_UNRESOLVED qhs-on wrong.name
@@ -1061,7 +1196,6 @@ live_failure GCT_QHS_INCOMPATIBLE qhs-on "$name"
 [ ! -e "$root/events" ]
 [ ! -e "$flag" ]
 echo nvm:3 > "$nvm"
-update="$root/adb/modules_update/galaxy_codec_tools_aptx_adaptive"
 mkdir -p "$update"
 touch "$pending" "$root/bluetooth"
 bt_health=stable
@@ -1188,7 +1322,7 @@ rm "$root/kills" "$root/events"
 
 # bind 自体の失敗でも Bluetooth を復帰させ、未適用の状態を保存しない。
 touch "$root/bind_failed"
-if run_live qhs-on "$name"; then exit 1; fi
+live_error "bind mount failed ($nvm)" qhs-on "$name"
 check_qhs 0 mount_failed "$name"
 [ -f "$root/bluetooth" ]
 [ ! -e "$flag" ]

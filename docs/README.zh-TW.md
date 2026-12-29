@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | **繁體中文** | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**最新版本 `v0.3.40`**
+**最新版本 `v0.3.41`**
 
 專為搭載 Snapdragon 處理器的 Samsung Galaxy 裝置打造的 Vector（Xposed）模組，可解鎖並擴充原廠受限的藍牙音訊編解碼器，同時加入藍牙音訊接收模式。  
 可使用 **aptX HD、aptX Adaptive、aptX Lossless、LHDC v5、Opus 與 SBC XQ**，或將 Galaxy 變成**藍牙音訊接收器（A2DP Sink）**。

@@ -1475,13 +1475,14 @@ class MainActivity : AppCompatActivity() {
         val app = applicationContext
         thread(name = "CompanionQhs") {
             val result = runCatching { CompanionModuleInstaller.setQhsNvmEnabled(app, enabled, expected) }
-                .getOrElse { QhsToggleResult(false) }
+                .getOrElse { QhsToggleResult(false, output = it.toString()) }
             try {
+                val detail = "success=${result.success} rootDenied=${result.rootDenied} " +
+                    "live=${result.liveApplied} btFailed=${result.btFailed} " +
+                    "incompatible=${result.incompatibleNvm} unresolved=${result.unresolvedNvm}"
                 val appended = DiagnosticLogStore(app).append(
                     if (result.success) "I" else "E", "APP", if (enabled) "qhs_enable" else "qhs_disable",
-                    "success=${result.success} rootDenied=${result.rootDenied} " +
-                        "live=${result.liveApplied} btFailed=${result.btFailed} " +
-                        "incompatible=${result.incompatibleNvm} unresolved=${result.unresolvedNvm}",
+                    if (!result.success && result.output.isNotBlank()) "$detail ${result.output.takeLast(600)}" else detail,
                 )
                 if (appended) app.contentResolver.notifyChange(ConfigProvider.LOGS, null, 0)
             } catch (_: Exception) {
@@ -1645,7 +1646,7 @@ class MainActivity : AppCompatActivity() {
                 showLiveResult(listOf(label))
                 return
             }
-            message(when {
+            val label = when {
                 result.success -> when (pendingStage?.qhsEnabled) {
                     true -> R.string.qhs_pending_on
                     false -> R.string.qhs_pending_off
@@ -1655,7 +1656,16 @@ class MainActivity : AppCompatActivity() {
                 result.incompatibleNvm -> R.string.qhs_incompatible
                 result.unresolvedNvm -> R.string.qhs_unresolved
                 else -> R.string.qhs_toggle_failed
-            })
+            }
+            if (label == R.string.qhs_toggle_failed && result.output.isNotBlank()) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.qhs_toggle_failed)
+                    .setMessage(result.output.takeLast(1200))
+                    .setPositiveButton(R.string.ok, null)
+                    .show()
+            } else {
+                message(label)
+            }
             return
         }
         val result = CompanionSession.result ?: return

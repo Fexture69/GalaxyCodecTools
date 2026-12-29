@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | **简体中文** | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**最新版本 `v0.3.40`**
+**最新版本 `v0.3.41`**
 
 面向搭载骁龙（Snapdragon）处理器的三星 Galaxy 设备的 Vector（Xposed）模块，用于解锁和扩展原厂受限的蓝牙音频编解码器，并支持蓝牙音频接收模式。  
 可使用 **aptX HD、aptX Adaptive、aptX Lossless、LHDC v5、Opus、SBC XQ**，或将 Galaxy 变成**蓝牙音频接收器（A2DP Sink）**。

@@ -16,9 +16,22 @@ qhs_enabled() {
     [ -f "$qhs_flag" ] && [ "$(cat "$qhs_flag")" = 1 ]
 }
 
+qhs_vendor_link() {
+    # 独立パーティション向けにインストーラが作る、モジュール直下の実ディレクトリへのリンクだけを許可する。
+    [ -d "$1/system" ] && [ ! -L "$1/vendor" ] && [ -d "$1/vendor" ] || return 1
+    # コマンド置換でリンク先に含まれる末尾の改行を落とさないよう、終端に印を付ける。
+    vendor_link=$(readlink -n "$1/system/vendor" 2>/dev/null && printf '.') || return 1
+    vendor_link=${vendor_link%.}
+    case "$vendor_link" in
+        ../vendor|./../vendor) return 0 ;;
+        /*) [ "$vendor_link" = "$1/vendor" ] ;;
+        *) return 1 ;;
+    esac
+}
+
 qhs_safe_tree() {
-    # 親ディレクトリがリンクに置換されているときは、モジュール外へ辿らない。
-    [ ! -L "$1" ] && [ ! -L "$1/system" ] && [ ! -L "$1/system/vendor" ]
+    [ ! -L "$1" ] && [ ! -L "$1/system" ] || return 1
+    [ ! -L "$1/system/vendor" ] || qhs_vendor_link "$1"
 }
 
 qhs_clear_overlay() {
@@ -111,7 +124,13 @@ qhs_stage() {
        [ "$(cat "$MODDIR/qhs_nvm.name")" != "$qhs_name" ]; then
         qhs_clear_overlay "$MODDIR" || return 1
     fi
-    mkdir -p "$qhs_overlay" && [ ! -d "$qhs_target" ] && [ ! -L "$qhs_target" ] || return 1
+    mkdir -p "$qhs_overlay" || return 1
+    # 呼び出し元の umask にかかわらず、次回起動時に Bluetooth HAL が参照できる権限とラベルに揃える。
+    [ ! -d "$MODDIR/system" ] || chmod 0755 "$MODDIR/system" || return 1
+    [ -L "$MODDIR/system/vendor" ] || [ ! -d "$MODDIR/system/vendor" ] || chmod 0755 "$MODDIR/system/vendor" || return 1
+    [ -L "$MODDIR/vendor" ] || [ ! -d "$MODDIR/vendor" ] || chmod 0755 "$MODDIR/vendor" || return 1
+    chmod 0755 "$qhs_overlay" && chcon u:object_r:vendor_firmware_file:s0 "$qhs_overlay" || return 1
+    [ ! -L "$qhs_target" ] && [ ! -d "$qhs_target" ] || return 1
     # 置換ファイルはモジュール内だけに生成し、必要な権限とラベルを設定してから公開する。
     prepared="$MODDIR/qhs_prepared"
     "$qhs_patcher" bt-nvm "$qhs_stock" "$prepared" &&
@@ -186,7 +205,7 @@ qhs_detach() {
         detach_file "$qhs_stock" ||
             echo "QHS の bind を解除できません。通常再起動が必要です。"
     elif qhs_safe_tree "$MODDIR" && [ ! -L "$qhs_overlay" ] &&
-         qhs_valid_name "$1" && [ -f "$qhs_overlay/$1" ] &&
+         qhs_valid_name "$1" && [ ! -L "$qhs_overlay/$1" ] && [ -f "$qhs_overlay/$1" ] &&
          file_mount "$qhs_dir/$1" &&
          nsenter -t 1 -m -- cmp -s "$qhs_dir/$1" "$qhs_overlay/$1"; then
         nsenter -t 1 -m -- umount "$qhs_dir/$1" ||

@@ -162,16 +162,22 @@ bt_resume() {
     return "$restart_status"
 }
 
+# 結果マーカーだけを標準出力に残し、失敗した処理と対象を標準エラーに記録する。
+qhs_error() {
+    echo "QHS $1 failed${2:+ ($2)}" >&2
+}
+
 publish_qhs() {
     prop_set debug.galaxycodectools.qhs_nvm_file "${qhs_name:-none}" &&
         prop_set debug.galaxycodectools.qhs_nvm_state "$1" &&
-        prop_set debug.galaxycodectools.qhs_nvm "$2"
+        prop_set debug.galaxycodectools.qhs_nvm "$2" || { qhs_error publish_qhs "$1"; return 1; }
 }
 
 clear_qhs() {
     [ -d /data/adb ] || return 0
     rm -f "$qhs_flag" "$qhs_pending" &&
-        qhs_clear_overlay "$qhs_current" && qhs_clear_overlay "$qhs_update"
+        qhs_clear_overlay "$qhs_current" && qhs_clear_overlay "$qhs_update" ||
+        { qhs_error clear_qhs; return 1; }
 }
 
 stage_qhs() (
@@ -183,13 +189,19 @@ stage_qhs() (
 )
 
 persist_qhs() {
-    qhs_save "$LIVE_DIR/qhs_nvm.name" "$qhs_name" || return 1
+    qhs_save "$LIVE_DIR/qhs_nvm.name" "$qhs_name" || { qhs_error persist_qhs "$LIVE_DIR"; return 1; }
     [ -d /data/adb ] || return 0
     for module in "$qhs_update" "$qhs_current"; do
         [ -d "$module" ] || continue
-        stage_qhs "$module" "$1" || return 1
+        # 初回起動前は更新印と module.prop だけの現行側を飛ばす。起動済みの旧版があれば両側に保存する。
+        if [ -d "$qhs_update" ] && [ "$module" = "$qhs_current" ] &&
+           [ -e "$qhs_current/update" ] && [ ! -f "$qhs_current/qhs.sh" ]; then
+            continue
+        fi
+        stage_qhs "$module" "$1" || { qhs_error persist_qhs "$module"; return 1; }
     done
-    qhs_save "$qhs_cache" "$qhs_name" && rm -f "$qhs_pending" && qhs_save "$qhs_flag" 1
+    qhs_save "$qhs_cache" "$qhs_name" && rm -f "$qhs_pending" && qhs_save "$qhs_flag" 1 ||
+        { qhs_error persist_qhs; return 1; }
 }
 
 resolve_qhs() {
@@ -209,13 +221,14 @@ resolve_qhs() {
 }
 
 rollback_qhs() {
+    if [ -n "${2:-}" ]; then qhs_error "$2" "$qhs_stock"; fi
     # 共有のディレクトリを外さず、今回追加した単独 bind だけを戻す。
     restored=1
     if [ "$qhs_bind" = 1 ]; then
-        detach_file "$qhs_stock" || restored=0
+        detach_file "$qhs_stock" || { qhs_error detach_file "$qhs_stock"; restored=0; }
     fi
     clear_qhs || restored=0
-    bt_resume || restored=0
+    bt_resume || { qhs_error bt_resume; restored=0; }
     publish_qhs "$1" 0 || restored=0
     if [ "$restored" = 1 ] && [ "$1" = bt_failed ]; then
         echo GCT_QHS_BT_FAILED
@@ -230,24 +243,25 @@ live_qhs_on() {
         persist_qhs "$qhs_target" && publish_qhs active 1
         return
     fi
-    prepare_file bt-nvm "$qhs_stock" "$qhs_target" u:object_r:vendor_firmware_file:s0 || return 1
+    prepare_file bt-nvm "$qhs_stock" "$qhs_target" u:object_r:vendor_firmware_file:s0 ||
+        { qhs_error prepare_file "$qhs_stock"; return 1; }
     persist_qhs "$prepared" || { clear_qhs; return 1; }
     if run_in_init_ns cmp -s "$qhs_stock" "$prepared"; then
-        mv -f "$prepared" "$qhs_target" && publish_qhs active 1
+        mv -f "$prepared" "$qhs_target" || { qhs_error mv "$qhs_target"; return 1; }
+        publish_qhs active 1
         return
     fi
 
     bt_pause
     # 先にファイルを差し替えると、mountinfo の参照元に削除済みの印が付いてしまう。
     if file_mount "$qhs_stock" "$qhs_target"; then
-        detach_file "$qhs_stock" "$qhs_target" || { rollback_qhs mount_failed; return 1; }
+        detach_file "$qhs_stock" "$qhs_target" || { rollback_qhs mount_failed detach_file; return 1; }
     fi
-    if ! mv -f "$prepared" "$qhs_target" || ! run_in_init_ns mount -o bind "$qhs_target" "$qhs_stock"; then
-        rollback_qhs mount_failed
-        return 1
-    fi
+    mv -f "$prepared" "$qhs_target" || { rollback_qhs mount_failed mv; return 1; }
+    run_in_init_ns mount -o bind "$qhs_target" "$qhs_stock" ||
+        { rollback_qhs mount_failed "bind mount"; return 1; }
     qhs_bind=1
-    qhs_verify_mount || { rollback_qhs mount_failed; return 1; }
+    qhs_verify_mount || { rollback_qhs mount_failed "mount verification"; return 1; }
     # 有効だった HAL が再起動後に一度も現れない場合も、健全とは判定しない。
     if ! bt_resume || ! qhs_bt_healthy ||
        { [ "$bt_enabled" = 1 ] && [ -n "$killed_bt_pids" ] && [ -z "$previous_pid" ]; }; then
@@ -277,9 +291,14 @@ live_qhs_off() {
     clear_qhs || return 1
     if [ "$mounted" = 1 ]; then
         bt_pause
-        detach_file "$qhs_stock" || { bt_resume; return 1; }
-        bt_resume || return 1
-        run_in_init_ns "$patcher" bt-nvm --check-compatible "$qhs_stock" || return 1
+        if ! detach_file "$qhs_stock"; then
+            qhs_error detach_file "$qhs_stock"
+            bt_resume || qhs_error bt_resume
+            return 1
+        fi
+        bt_resume || { qhs_error bt_resume; return 1; }
+        run_in_init_ns "$patcher" bt-nvm --check-compatible "$qhs_stock" ||
+            { qhs_error "compatibility check" "$qhs_stock"; return 1; }
         if run_in_init_ns "$patcher" bt-nvm --is-patched "$qhs_stock" >/dev/null 2>&1; then
             echo GCT_NEEDS_REBOOT
             return 0
