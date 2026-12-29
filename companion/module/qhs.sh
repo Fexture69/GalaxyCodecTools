@@ -163,16 +163,34 @@ qhs_rollback() {
     qhs_clear_overlay "$qhs_update"
 }
 
+# ファイルへの単独マウントだけを扱う。/data が別パーティションなら第4列は /adb 等から始まる。
+file_mount() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        awk -v path="$1" -v source="${2:-}" '
+            $5 == path {
+                count++
+                if (!source || $4 == source || (source ~ /^\/data\// && $4 == substr(source, 6))) match_source=1
+            }
+            END { exit !(count == 1 && match_source) }
+        ' "${GALAXY_CODEC_PROC:-/proc}/1/mountinfo" 2>/dev/null
+}
+
+detach_file() {
+    file_mount "$@" || return 1
+    run_in_init_ns umount "$1" || { file_mount "$@" && run_in_init_ns umount -l "$1"; }
+}
+
 qhs_detach() {
     # 自分で追加した bind か、同じ置換ファイルの単独マウントだけを外す。
     if [ "$qhs_bind" = 1 ]; then
-        run_in_init_ns umount "$qhs_stock" || run_in_init_ns umount -l "$qhs_stock" ||
+        detach_file "$qhs_stock" ||
             echo "QHS の bind を解除できません。通常再起動が必要です。"
     elif qhs_safe_tree "$MODDIR" && [ ! -L "$qhs_overlay" ] &&
          qhs_valid_name "$1" && [ -f "$qhs_overlay/$1" ] &&
-         awk -v path="$qhs_dir/$1" '$5 == path { found=1 } END { exit !found }' /proc/1/mountinfo 2>/dev/null &&
+         file_mount "$qhs_dir/$1" &&
          nsenter -t 1 -m -- cmp -s "$qhs_dir/$1" "$qhs_overlay/$1"; then
-        nsenter -t 1 -m -- umount "$qhs_dir/$1" || nsenter -t 1 -m -- umount -l "$qhs_dir/$1" ||
+        nsenter -t 1 -m -- umount "$qhs_dir/$1" ||
+            { file_mount "$qhs_dir/$1" && nsenter -t 1 -m -- umount -l "$qhs_dir/$1"; } ||
             echo "QHS の先行マウントを解除できません。通常再起動が必要です。"
     fi
 }
@@ -254,6 +272,9 @@ qhs_mount() {
     qhs_verify_mount || qhs_fail mount_failed
 }
 
+# 再起動と経過観察で対象の実装を揃える。
+qhs_bt_services="${GALAXY_CODEC_BT_HAL_BIN:-android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti}"
+
 qhs_bt_healthy() {
     bt_bin=${GALAXY_CODEC_BT_HAL_BIN:-}
     previous_pid=
@@ -265,8 +286,7 @@ qhs_bt_healthy() {
             pid=$(pidof "$bt_bin" 2>/dev/null) || pid=
         else
             # 最初に稼働を確認した実装だけを追跡し、消滅時に別の HAL へ乗り換えない。
-            for candidate in android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti \
-                             android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti; do
+            for candidate in $qhs_bt_services; do
                 pid=$(pidof "$candidate" 2>/dev/null) || pid=
                 if [ -n "$pid" ]; then
                     bt_bin=$candidate

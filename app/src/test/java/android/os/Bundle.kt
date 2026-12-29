@@ -8,6 +8,10 @@ class Bundle {
     fun putBoolean(key: String, value: Boolean) { values[key] = value }
     fun putInt(key: String, value: Int) { values[key] = value }
     fun putLong(key: String, value: Long) { values[key] = value }
+    fun putIntArray(key: String, value: IntArray?) { values[key] = value }
+    fun putLongArray(key: String, value: LongArray?) { values[key] = value }
+    fun getIntArray(key: String) = values[key] as? IntArray
+    fun getLongArray(key: String) = values[key] as? LongArray
     fun getString(key: String) = values[key] as? String
     @JvmOverloads fun getBoolean(key: String, default: Boolean = false) = values[key] as? Boolean ?: default
     @JvmOverloads fun getInt(key: String, default: Int = 0) = values[key] as? Int ?: default

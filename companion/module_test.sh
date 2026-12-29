@@ -3,7 +3,7 @@
 set -eu
 if [ "$#" -eq 0 ]; then
     sh "$0" sh
-    dash "$0" dash
+    if command -v dash >/dev/null 2>&1; then dash "$0" dash; fi
     exit 0
 fi
 shell=$1
@@ -17,9 +17,10 @@ export GALAXY_CODEC_APM_STOCK="$root/apm_stock"
 export props="$root/props" vendor_fp_mock=vendor1 system_fp_mock=system1
 mkdir -p "$MODPATH/bin" "$root/bin" "$root/adb/ksu"
 cp module/module.prop "$MODPATH/"
-for script in customize post-fs-data service apm qhs uninstall; do
+for script in customize post-fs-data service apm qhs audio live_apply uninstall; do
     sed -e "s|/data/adb|$root/adb|g" \
-        -e "s|^stock=/vendor/.*|stock=$root/stock|" \
+        -e "s|/data/local/tmp|$root/local/tmp|g" \
+        -e "s|stock=/vendor/lib64/.*|stock=$root/stock|" \
         -e 's|system\$stock|system/target|' "module/$script.sh" > "$MODPATH/$script.sh"
 done
 cat > "$MODPATH/bin/codec_patcher" <<'PATCH'
@@ -68,12 +69,26 @@ PROP
 cat > "$root/bin/resetprop" <<'RESET'
 #!/bin/sh
 if [ "$1" = -n ]; then shift; fi
+if [ "$1" = "${fail_prop:-}" ]; then
+    echo "$1" >> "$root/prop_errors"
+    exit 1
+fi
 printf '%s\n' "$2" > "$props.$1"
 RESET
 printf '#!/bin/sh\necho "$@" >> "$root/contexts"\n' > "$root/bin/chcon"
 cat > "$root/bin/pidof" <<'PID'
 #!/bin/sh
 if [ -n "${trace_pid:-}" ]; then echo "$1" >> "$root/pid_trace"; fi
+if [ "${second_hal:-}" = 1 ] && [ "$1" = android.hardware.bluetooth-service-qti ]; then
+    count=$(cat "$root/second_count" 2>/dev/null || echo 0)
+    echo $((count + 1)) > "$root/second_count"
+    case "$count" in
+        0) echo "449 450" ;;
+        1) echo 450 ;;
+        *) echo "旧 HAL 終了" >> "$root/events"; echo 451 ;;
+    esac
+    exit
+fi
 if [ "$1" = "${bt_live:-android.hardware.bluetooth@aidl-service-qti}" ]; then
     count=$(cat "$root/pid_count" 2>/dev/null || echo 0)
     echo $((count + 1)) > "$root/pid_count"
@@ -82,17 +97,43 @@ if [ "$1" = "${bt_live:-android.hardware.bluetooth@aidl-service-qti}" ]; then
         once) if [ "$count" = 0 ]; then echo 400; else echo 401; fi ;;
         exit) [ "$count" = 0 ] && echo 400 ;;
         off) exit 1 ;;
+        stable) cat "$root/bt_pid" 2>/dev/null || echo 400 ;;
+        delayed)
+            case "$count" in
+                0|1) echo 400 ;;
+                2) exit 1 ;;
+                3) echo "新しい HAL" >> "$root/events"; echo 401 ;;
+                *) echo 401 ;;
+            esac ;;
         *) echo 400 ;;
     esac
     exit
 fi
+if [ "$1" = com.android.bluetooth ]; then
+    [ -e "$root/bluetooth" ] && echo 500
+    exit
+fi
+if [ "${audio_alias:-}" = 1 ]; then exit 1; fi
+if [ "$1" = audioserver ] && [ -d "$GALAXY_CODEC_PROC/422" ]; then echo 422; exit; fi
+if [ "$1" = audiohalservice.qti ] && [ -d "$GALAXY_CODEC_PROC/202" ]; then echo 202; exit; fi
 if [ "$1" = audioserver ] && [ -d "$GALAXY_CODEC_PROC/411" ]; then echo 411; exit; fi
 [ "$1" = audiohalservice.qti ] && [ -d "$GALAXY_CODEC_PROC/101" ] && echo 101
 PID
 cat > "$root/bin/kill" <<'KILL'
 #!/bin/sh
 set -eu
+if [ "$1" = -0 ]; then
+    echo "$2" >> "$root/probes"
+    [ "$2" != "${vanished_pid:-}" ]
+    exit
+fi
 echo "$1" >> "$root/kills"
+[ "$1" != "${vanished_pid:-}" ] && [ "$1" != "${denied_pid:-}" ] || exit 1
+if [ "${bt_health:-}" = stable ] && [ "$1" = "$(cat "$root/bt_pid" 2>/dev/null || echo 400)" ]; then
+    echo $(($1 + 1)) > "$root/bt_pid"
+    exit 0
+fi
+case "$1" in 4[0-9][0-9]|500) if [ "$1" != 411 ] && [ "$1" != 412 ]; then exit 0; fi ;; esac
 if [ "$1" = 411 ] || [ "$1" = 412 ]; then
     rm -rf "$GALAXY_CODEC_PROC/$1"
     if [ -d "$root/apm_restarted" ]; then mv "$root/apm_restarted" "$GALAXY_CODEC_PROC/422"; fi
@@ -107,6 +148,13 @@ cat > "$root/bin/nsenter" <<'NS'
 [ "$1 $2 $3 $4" = "-t 1 -m --" ] || exit 1
 shift 4
 [ ! -f "$root/no_ns" ] || exit 1
+if [ -f "$root/live_test" ]; then
+    case "$1" in
+        true) exit 0 ;;
+        mount|umount|cmp|*/codec_patcher) exec "$@" ;;
+        *) exit 1 ;;
+    esac
+fi
 case "$1" in
     true) exit 0 ;;
     sha256sum)
@@ -124,6 +172,7 @@ case "$1" in
         fi
         [ "$2" = "$nvm" ] || exit 1
         echo umount >> "$root/qhs_mounts"
+        : > "$GALAXY_CODEC_PROC/1/mountinfo"
         cp "$nvm" "$root/init_nvm" ;;
     mount)
         if [ "$5" = "$GALAXY_CODEC_APM_STOCK" ]; then
@@ -135,7 +184,10 @@ case "$1" in
         if [ "$5" = "${nvm:-}" ]; then
             [ "$2 $3" = "-o bind" ] || exit 1
             echo bind >> "$root/qhs_mounts"
-            [ ! -f "$root/bind_failed" ] && cp "$4" "$root/init_nvm"
+            [ ! -f "$root/bind_failed" ] || exit 1
+            mkdir -p "$GALAXY_CODEC_PROC/1"
+            echo "17 1 0:1 $4 $5 rw - ext4 /dev/data rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
+            cp "$4" "$root/init_nvm"
             exit
         fi
         [ "$2 $3" = "-o bind" ] && [ "$5" = "$root/stock" ] || exit 1
@@ -164,6 +216,10 @@ abort() { echo "$*" >&2; exit 1; }
 set_perm() { chmod "$4" "$1" && chcon "$5" "$1"; }
 ui_print() { :; }
 run_module() {
+    if [ "$1" = post-fs-data ] && [ -f "$GALAXY_CODEC_PROC/1/mountinfo" ] && [ ! -f "$root/live_test" ]; then
+        # 新しい起動に前回のサービスが追加した NVM の bind は引き継がれない。
+        if grep -q '^17 ' "$GALAXY_CODEC_PROC/1/mountinfo"; then : > "$GALAXY_CODEC_PROC/1/mountinfo"; fi
+    fi
     # 組み込みの kill より優先される関数でテスト用コマンドへ転送する。
     "$shell" -c 'kill() { "$root/bin/kill" "$@"; }; . "$0"' "$MODPATH/$1.sh"
 }
@@ -589,7 +645,7 @@ for service in android.hardware.bluetooth@aidl-service-qti android.hardware.blue
     check_bt "$service" loop 1 "$skipped"
     skipped=$((skipped + 1))
 done
-GALAXY_CODEC_BT_HAL_BIN=custom.qti check_bt custom.qti once 0 0
+(GALAXY_CODEC_BT_HAL_BIN=custom.qti check_bt custom.qti once 0 0)
 
 apm_lib=libaudiopolicymanagerdefault.so
 apm_file="$MODPATH/system/lib64/$apm_lib"
@@ -777,4 +833,417 @@ run_module uninstall
 [ ! -e "$flag" ]
 [ ! -e "$cache" ]
 [ ! -e "$pending" ]
+
+# ライブ適用では、単独 bind とディレクトリ overlay を mountinfo の別エントリで再現する。
+export mountinfo="$GALAXY_CODEC_PROC/1/mountinfo"
+export live_dir="$root/adb/galaxy_codec_tools_live" fallback="$root/local/tmp/galaxy_codec_tools_live"
+mkdir -p "$root/local/tmp" "$GALAXY_CODEC_PROC/1"
+echo "10 1 0:2 / $GALAXY_CODEC_QHS_FW_DIR rw - overlay overlay rw" > "$mountinfo"
+echo "11 1 0:3 / $nvm.other rw - tmpfs tmpfs rw" >> "$mountinfo"
+cp "$mountinfo" "$root/shared"
+touch "$root/live_test"
+cat > "$root/bin/mount" <<'MOUNT'
+#!/bin/sh
+set -eu
+[ "$1 $2" = "-o bind" ] && [ -f "$3" ] || exit 1
+case "$4" in "$root/stock"|"$GALAXY_CODEC_APM_STOCK"|"$nvm") ;; *) exit 1 ;; esac
+[ ! -e "$4.original" ] && [ ! -e "$root/bind_failed" ] || exit 1
+cp "$4" "$4.original"
+cp "$3" "$4"
+echo "20 1 0:1 $3 $4 rw - ext4 /dev/data rw" >> "$mountinfo"
+echo "bind $4" >> "$root/events"
+MOUNT
+cat > "$root/bin/umount" <<'UMOUNT'
+#!/bin/sh
+set -eu
+echo "umount $*" >> "$root/events"
+if [ "$1" = -l ]; then shift; elif [ -e "$root/lazy" ]; then exit 1; fi
+[ -f "$1.original" ] || exit 1
+mv "$1.original" "$1"
+awk -v path="$1" '$5 != path' "$mountinfo" > "$mountinfo.tmp"
+mv "$mountinfo.tmp" "$mountinfo"
+UMOUNT
+cat > "$root/bin/cmd" <<'CMD'
+#!/bin/sh
+[ "$1" = bluetooth_manager ] || exit 1
+echo "$2" >> "$root/events"
+# One UI 9 のコマンドが標準出力に書き込む実行通知を再現する。
+echo "ShellCommand: Exec $2"
+case "$2" in
+    disable)
+        touch "$root/bt_disabled"
+        [ "${ble_resident:-}" = 1 ] || rm -f "$root/bluetooth" ;;
+    enable) rm -f "$root/bt_disabled"; touch "$root/bluetooth" ;;
+    wait-for-state:STATE_OFF|wait-for-state:STATE_ON) [ "${wait_failed:-}" != 1 ] ;;
+    *) exit 1 ;;
+esac
+CMD
+cat > "$root/bin/timeout" <<'TIMEOUT'
+#!/bin/sh
+echo "$1 $4" >> "$root/timeouts"
+shift
+exec "$@"
+TIMEOUT
+cat > "$root/bin/settings" <<'SETTINGS'
+#!/bin/sh
+[ "$*" = "get global bluetooth_on" ] || exit 1
+if [ -e "$root/bt_disabled" ]; then
+    printf '0\r\n'
+else
+    printf '%s\r\n' "${bt_setting-null}"
+fi
+SETTINGS
+chmod +x "$root"/bin/*
+rm -f "$root/kills" "$root/events"
+rm -rf "$GALAXY_CODEC_PROC/422" "$GALAXY_CODEC_PROC/101" "$GALAXY_CODEC_PROC/202"
+run_live() {
+    "$shell" -c 'kill() { "$root/bin/kill" "$@"; }; . "$0"' "$MODPATH/live_apply.sh" "$@"
+}
+live_ok() {
+    output=$(run_live "$@") || { echo "$output" >&2; exit 1; }
+    [ "$output" = GCT_LIVE_APPLIED ] ||
+        [ "$output" = "$(printf 'GCT_QHS_ACTIVE\nGCT_LIVE_APPLIED')" ] ||
+        { echo "$output" >&2; exit 1; }
+}
+live_failure() {
+    marker=$1
+    shift
+    if output=$(run_live "$@"); then exit 1; fi
+    [ "$output" = "$marker" ] || exit 1
+}
+
+# 無関係な同名ライブラリの利用者はそのままに、未パッチの対象だけを再起動する。
+echo stock:3 > "$stock"
+echo apm:4 > "$apm_input"
+echo nvm:3 > "$nvm"
+mock_process "$GALAXY_CODEC_PROC/101" "$original"
+mock_process "$GALAXY_CODEC_PROC/303" "$original"
+mock_process "$root/restarted" "$patched"
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_fast"
+touch "$root/bluetooth" "$root/no_ns"
+if run_live apply; then exit 1; fi
+[ ! -e "$root/kills" ]
+rm "$root/no_ns"
+live_ok apply
+check_state 1 active
+check_apm 1 active live_restarted_verified
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 37 ]
+[ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support")" = true ]
+[ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support")" = true ]
+[ "$(cat "$root/kills")" = "$(printf '101\n411\n500')" ]
+cmp "$stock" "$patched"
+cmp "$apm_input" "$apm_fast"
+for file in "$live_dir/$library" "$live_dir/$apm_lib"; do
+    [ "$(LC_ALL=C ls -l "$file" | cut -c1-10)" = -rw-r--r-- ]
+done
+
+# 再適用では古い bind を一度だけ外し、検証済みの音声デーモンを終了しない。
+rm "$root/kills" "$root/events"
+mv "$root/bin/resetprop" "$root/bin/setprop"
+rm "$props.debug.galaxycodectools.aptx_ad_hal"
+live_ok apply
+check_state 1 active
+check_apm 1 active live_verified
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_verified ]
+[ "$(cat "$root/kills")" = 500 ]
+[ "$(cat "$root/events")" = "$(printf 'umount %s\nbind %s\numount %s\nbind %s' "$stock" "$stock" "$apm_input" "$apm_input")" ]
+umount "$stock"
+umount "$apm_input"
+cmp "$mountinfo" "$root/shared"
+
+# root 管理ツールと /data/adb が使えず、init と同じ名前空間で直接実行する場合。
+mkdir -p "$GALAXY_CODEC_PROC/1/ns" "$GALAXY_CODEC_PROC/self/ns"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/1/ns/mnt"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/self/ns/mnt"
+touch "$root/no_ns"
+mv "$root/adb" "$root/saved_adb"
+touch "$root/adb"
+rm "$root/bluetooth" "$root/kills"
+live_ok apply
+check_state 1 active
+check_apm 1 active live_verified
+[ -f "$fallback/$library" ]
+[ ! -e "$root/kills" ]
+live_ok qhs-on "$name"
+check_qhs 1 active "$name"
+live_ok qhs-off
+check_qhs 0 disabled "$name"
+[ ! -e "$root/bluetooth" ]
+umount "$stock"
+umount "$apm_input"
+rm "$root/adb" "$root/no_ns"
+mv "$root/saved_adb" "$root/adb"
+mv "$root/bin/setprop" "$root/bin/resetprop"
+
+# 片方のみ対応する場合は続行。両方が失敗したときやマッピングを読めないときは成功を返さない。
+echo unsupported > "$stock"
+live_ok apply
+check_state 0 patch_failed
+check_apm 1 active live_verified
+umount "$apm_input"
+echo unsupported > "$apm_input"
+if run_live apply; then exit 1; fi
+echo stock:3 > "$stock"
+live_ok apply
+check_state 1 active
+check_apm 0 patch_failed none
+mv "$GALAXY_CODEC_PROC/202/map_files" "$root/hidden"
+if run_live apply; then exit 1; fi
+[ ! -e "$root/kills" ]
+mv "$root/hidden" "$GALAXY_CODEC_PROC/202/map_files"
+
+# pidof で見つからない HAL と audioserver も、実行ファイルと読み込み先を再確認する。
+rm -rf "$GALAXY_CODEC_PROC/202" "$GALAXY_CODEC_PROC/422"
+mock_process "$GALAXY_CODEC_PROC/101" "$original"
+mock_process "$root/restarted" "$patched"
+for dir in "$GALAXY_CODEC_PROC/101" "$root/restarted"; do
+    echo android.hardware.audio.service-aidl > "$dir/comm"
+    ln -s /vendor/bin/hw/android.hardware.audio.service-aidl "$dir/exe"
+done
+ln -s /system/bin/app_process64 "$GALAXY_CODEC_PROC/303/exe"
+mock_process "$GALAXY_CODEC_PROC/304" "$original"
+ln -s /data/app/example/bin/audio "$GALAXY_CODEC_PROC/304/exe"
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_fast"
+ln -s /system/bin/audioserver "$GALAXY_CODEC_PROC/411/exe"
+ln -s /system/bin/audioserver "$root/apm_restarted/exe"
+mock_process "$GALAXY_CODEC_PROC/412" "$apm_old"
+ln -s /vendor/bin/hw/android.hardware.audio.service-aidl "$GALAXY_CODEC_PROC/412/exe"
+echo apm:4 > "$apm_input"
+(export audio_alias=1; live_ok apply)
+check_state 1 active
+check_apm 1 active live_restarted_verified
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
+[ "$(cat "$root/kills")" = "$(printf '101\n411')" ]
+cmp "$stock" "$patched"
+cmp "$apm_input" "$apm_fast"
+umount "$apm_input"
+echo unsupported > "$apm_input"
+rm "$root/kills" "$GALAXY_CODEC_PROC/202/exe"
+ln -s /odm/bin/hw/audio-hal "$GALAXY_CODEC_PROC/202/exe"
+(export audio_alias=1; live_ok apply)
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_verified ]
+[ ! -e "$root/kills" ]
+
+# R2.2 だけが書き込めない端末では R2.1 を維持し、必須の R2.1 が失敗した場合は解除する。
+r21=persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support
+r22=persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support
+rm -f "$props.$r21" "$props.$r22"
+(export fail_prop="$r22"; live_ok apply)
+check_state 1 active
+[ "$(cat "$root/prop_errors")" = "$r22" ]
+[ "$(cat "$props.$r21")" = true ]
+[ ! -e "$props.$r22" ]
+if (export fail_prop="$r21"; run_live apply); then exit 1; fi
+check_state 0 mount_failed
+[ "$(tail -1 "$root/prop_errors")" = "$r21" ]
+[ "$(cat "$stock")" = stock:3 ]
+
+# Bluetooth が列挙直後に終了した場合は成功とし、生存したままの終了失敗は無視しない。
+touch "$root/bluetooth"
+(export vanished_pid=500; live_ok apply)
+check_state 1 active
+[ "$(cat "$root/probes")" = 500 ]
+if (export denied_pid=500; run_live apply); then exit 1; fi
+[ "$(cat "$root/probes")" = "$(printf '500\n500')" ]
+[ "$(cat "$root/kills")" = "$(printf '500\n500')" ]
+rm "$root/probes" "$root/kills" "$root/bluetooth"
+umount "$stock"
+echo apm:4 > "$apm_input"
+
+# 名前と互換性を確認するまでは、フラグも稼働中の Bluetooth も変更しない。
+rm -f "$root/events"
+live_failure GCT_QHS_UNRESOLVED qhs-on wrong.name
+echo signed > "$nvm"
+live_failure GCT_QHS_INCOMPATIBLE qhs-on "$name"
+[ ! -e "$root/events" ]
+[ ! -e "$flag" ]
+echo nvm:3 > "$nvm"
+update="$root/adb/modules_update/galaxy_codec_tools_aptx_adaptive"
+mkdir -p "$update"
+touch "$pending" "$root/bluetooth"
+bt_health=stable
+export bt_setting=1
+live_ok qhs-on "$name"
+check_qhs 1 active "$name"
+[ "$(cat "$flag")" = 1 ]
+[ ! -e "$pending" ]
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\nbind %s\nenable\nwait-for-state:STATE_ON' "$nvm")" ]
+[ "$(cat "$root/timeouts")" = "$(printf '6 wait-for-state:STATE_OFF\n8 wait-for-state:STATE_ON')" ]
+[ "$(cat "$root/kills")" = 400 ]
+[ "$(cat "$nvm")" = qhs:3 ]
+cmp "$nvm" "$prev/system/vendor/firmware/$name"
+cmp "$nvm" "$update/system/vendor/firmware/$name"
+cmp "$nvm" "$live_dir/$name"
+grep -q "u:object_r:vendor_firmware_file:s0 $live_dir/" "$root/contexts"
+rm "$root/events" "$root/kills"
+live_ok qhs-on
+[ ! -e "$root/events" ]
+[ ! -e "$root/kills" ]
+live_ok qhs-off
+check_qhs 0 disabled "$name"
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\numount %s\nenable\nwait-for-state:STATE_ON' "$nvm")" ]
+[ "$(cat "$root/kills")" = 401 ]
+[ "$(cat "$nvm")" = nvm:3 ]
+[ ! -e "$flag" ]
+[ ! -e "$prev/system/vendor/firmware" ]
+[ ! -e "$update/system/vendor/firmware" ]
+cmp "$mountinfo" "$root/shared"
+
+# 設定済みなら導入時にも QHS を適用し、Bluetooth の二重再起動を避ける。
+echo 1 > "$flag"
+rm "$root/events" "$root/kills"
+live_ok apply
+printf '%s\n' "$output" | grep -Fxq GCT_QHS_ACTIVE
+check_qhs 1 active "$name"
+[ "$(cat "$root/kills")" = 402 ]
+[ "$(grep -c '^disable$' "$root/events")" = 1 ]
+live_ok qhs-off
+umount "$stock"
+umount "$apm_input"
+
+# 終了要求後も旧 PID が一度残り、いったん空になってから後継が起動する。
+rm "$root/pid_count" "$root/kills" "$root/events"
+bt_health=delayed
+live_ok qhs-on "$name"
+check_qhs 1 active "$name"
+[ "$(cat "$root/kills")" = 400 ]
+[ "$(cat "$root/probes")" = 400 ]
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\nbind %s\n新しい HAL\nenable\nwait-for-state:STATE_ON' "$nvm")" ]
+[ "$(cat "$flag")" = 1 ]
+[ "$(cat "$nvm")" = qhs:3 ]
+bt_health=stable
+live_ok qhs-off
+
+# 先に新しい HAL が現れても、別の実装に旧 PID が一つでも残っていれば待つ。
+rm "$root/events" "$root/kills" "$root/probes" "$root/bt_pid"
+(export second_hal=1; live_ok qhs-on "$name")
+check_qhs 1 active "$name"
+[ "$(cat "$root/kills")" = "$(printf '400\n449\n450')" ]
+[ "$(cat "$root/probes")" = 450 ]
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\nbind %s\n旧 HAL 終了\nenable\nwait-for-state:STATE_ON' "$nvm")" ]
+live_ok qhs-off
+
+# BLE が常駐していても、明示的にオフなら HAL とマウントだけを更新する。
+rm "$root/events" "$root/kills" "$root/probes" "$root/bt_pid" "$root/timeouts"
+bt_setting=0
+[ -f "$root/bluetooth" ]
+live_ok qhs-on "$name"
+check_qhs 1 active "$name"
+[ "$(cat "$root/kills")" = 400 ]
+[ "$(cat "$root/events")" = "bind $nvm" ]
+[ "$(cat "$nvm")" = qhs:3 ]
+live_ok qhs-off
+check_qhs 0 disabled "$name"
+[ "$(cat "$root/kills")" = "$(printf '400\n401')" ]
+[ "$(cat "$root/events")" = "$(printf 'bind %s\numount %s' "$nvm" "$nvm")" ]
+[ ! -e "$root/timeouts" ]
+[ -f "$root/bluetooth" ]
+cmp "$mountinfo" "$root/shared"
+
+# 設定が取得できなければプロセスで判定する。待機コマンド非対応でも設定がオフなら待ち続けない。
+rm -f "$root/events" "$root/pid_trace"
+(export bt_setting=null ble_resident=1 wait_failed=1 trace_pid=1; live_ok qhs-on "$name")
+check_qhs 1 active "$name"
+[ "$(grep -Fxc com.android.bluetooth "$root/pid_trace")" = 1 ]
+[ "$(cat "$root/events")" = "$(printf 'disable\nwait-for-state:STATE_OFF\nbind %s\nenable\nwait-for-state:STATE_ON' "$nvm")" ]
+bt_setting=1
+live_ok qhs-off
+
+# 異常時は遅延解除も試し、元の Bluetooth 設定と純正 NVM を復元する。
+rm "$root/events" "$root/kills" "$root/pid_count"
+bt_health=loop
+touch "$root/lazy"
+live_failure GCT_QHS_BT_FAILED qhs-on "$name"
+check_qhs 0 bt_failed "$name"
+[ "$(cat "$nvm")" = nvm:3 ]
+[ ! -e "$flag" ]
+[ ! -e "$pending" ]
+[ ! -e "$prev/system/vendor/firmware" ]
+[ ! -e "$update/system/vendor/firmware" ]
+[ -f "$root/bluetooth" ]
+[ "$(wc -l < "$root/kills" | tr -d ' ')" = 2 ]
+grep -Fxq "umount -l $nvm" "$root/events"
+cmp "$mountinfo" "$root/shared"
+bt_health=stable
+rm "$root/lazy" "$root/kills" "$root/events"
+
+# 設定だけオンで、終了させた HAL が確認開始前に消滅した場合にも復元する。
+rm "$root/bluetooth" "$root/pid_count"
+export bt_setting=1
+bt_health=exit
+live_failure GCT_QHS_BT_FAILED qhs-on "$name"
+check_qhs 0 bt_failed "$name"
+# 終了対象の取得、最大 5 回の待機、6 回の健全性確認、復元時の再取得。
+[ "$(cat "$root/pid_count")" = 13 ]
+[ -f "$root/bluetooth" ]
+[ "$(cat "$nvm")" = nvm:3 ]
+[ ! -e "$flag" ]
+cmp "$mountinfo" "$root/shared"
+bt_health=stable
+unset bt_setting
+rm "$root/kills" "$root/events"
+
+# bind 自体の失敗でも Bluetooth を復帰させ、未適用の状態を保存しない。
+touch "$root/bind_failed"
+if run_live qhs-on "$name"; then exit 1; fi
+check_qhs 0 mount_failed "$name"
+[ -f "$root/bluetooth" ]
+[ ! -e "$flag" ]
+[ ! -e "$update/system/vendor/firmware" ]
+cmp "$mountinfo" "$root/shared"
+rm "$root/bind_failed" "$root/kills" "$root/events"
+
+# 共有 overlay での起動後は、ディレクトリにも似た名前の別マウントにも一切触れない。
+echo qhs:3 > "$nvm"
+live_ok qhs-on "$name"
+touch "$pending"
+[ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
+[ ! -e "$flag" ]
+[ ! -e "$pending" ]
+[ ! -e "$prev/system/vendor/firmware" ]
+[ ! -e "$update/system/vendor/firmware" ]
+check_qhs 1 active "$name"
+echo nvm:3 > "$nvm"
+live_ok qhs-off
+check_qhs 0 disabled "$name"
+cmp "$mountinfo" "$root/shared"
+[ ! -e "$root/kills" ]
+[ ! -e "$root/events" ]
+
+# NVM 名が未取得でオフにしたときは、適用中の場合だけ対象不明のエラーを返す。
+nv_ver=''
+rm -f "$MODPATH/qhs_nvm.name" "$live_dir/qhs_nvm.name" "$cache" "$root/bluetooth"
+touch "$flag" "$pending"
+mkdir -p "$prev/system/vendor/firmware" "$update/system/vendor/firmware"
+live_ok qhs-off
+[ "$output" = GCT_LIVE_APPLIED ]
+check_qhs 0 disabled
+[ ! -e "$flag" ]
+[ ! -e "$pending" ]
+[ ! -e "$prev/system/vendor/firmware" ]
+[ ! -e "$update/system/vendor/firmware" ]
+printf '1\r\n' > "$qhs_prop"
+touch "$flag" "$pending"
+live_failure GCT_QHS_UNRESOLVED qhs-off
+[ ! -e "$flag" ]
+[ ! -e "$pending" ]
+[ "$(getprop debug.galaxycodectools.qhs_nvm | tr -d '\r\n')" = 1 ]
+[ ! -e "$root/events" ]
+[ ! -e "$root/kills" ]
+cmp "$mountinfo" "$root/shared"
+
+# 通常起動で作業領域を掃除し、リンクや通常ファイルならそのまま残す。
+run_module post-fs-data
+[ ! -e "$live_dir" ]
+[ ! -e "$fallback" ]
+ln -s "$root/shared_dir" "$fallback"
+mkdir "$root/shared_dir"
+touch "$root/shared_dir/keep" "$live_dir"
+run_module post-fs-data
+[ -L "$fallback" ]
+[ -f "$root/shared_dir/keep" ]
+[ -f "$live_dir" ]
 echo "$shell OK"

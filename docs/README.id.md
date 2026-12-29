@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | **Bahasa Indonesia** | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**Rilis terbaru `v0.3.39`**
+**Rilis terbaru `v0.3.40`**
 
 Modul Vector (Xposed) untuk perangkat Samsung Galaxy bertenaga Snapdragon yang membuka kunci dan memperluas codec audio Bluetooth yang dibatasi, sekaligus menambahkan mode penerima.  
 Gunakan **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, dan SBC XQ**, atau ubah Galaxy Anda menjadi **penerima audio Bluetooth (A2DP Sink)**.
@@ -12,19 +12,20 @@ Gunakan **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, dan SBC XQ**, at
 ## Fitur Utama
 
 - **Buka kunci codec Bluetooth yang dibatasi**: Mengaktifkan **aptX HD**, **LHDC v5**, dan **Opus (A2DP)** berdampingan dengan codec bawaan **SBC / AAC / aptX / LDAC / SSC**.
+- **Tab Kontrol audio (Audio Control — peralihan langsung di dalam aplikasi)**: Pantau dan ubah secara real-time codec A2DP yang sedang terhubung, sample rate, kedalaman bit, mode saluran, kualitas LDAC, bitrate LHDC v5, SBC XQ, dan mode latensi rendah (LL / ULL), serta ON/OFF LE Audio per perangkat, profil/konfigurasi output, dan mode game langsung di dalam aplikasi tanpa perlu bolak-balik ke Opsi Pengembang (tersinkronisasi dua arah dengan pengaturan OS).
 - **Peningkatan LHDC v5 (patch runtime Android 17 / One UI 9 & pemilih bitrate)**:
   - Secara otomatis menerapkan patch runtime yang aman berbasis verifikasi pola instruksi ARM64 (pemeriksaan overflow, konfigurasi codec SEH, dan penanganan antrean dual-audio) untuk memperbaiki kegagalan pemutaran dan crash pada encoder LHDC v5 bawaan Samsung di Android 17 / One UI 9.
-  - Pilih **bitrate LHDC v5** langsung dari Pengaturan: **Otomatis (Auto) / 500 kbps / 900 kbps / 1000 kbps** (perangkat penerima dapat membatasi bitrate efektif).
+  - Pilih **bitrate LHDC v5** langsung dari tab **Kontrol audio** (Audio Control): **Otomatis (Auto) / 500 kbps / 900 kbps / 1000 kbps** (perangkat penerima dapat membatasi bitrate efektif).
 - **Ekspansi SBC XQ (Dual Channel hingga batas EDR 3M)**:
   - Memperluas SBC standar (maksimal 328 kbps) pada perangkat yang mendukung Dual Channel hingga **618 kbps pada 44,1 kHz (bitpool 53)** dan **648 kbps pada 48 kHz (bitpool 51)**.
   - Pilih antara **Mati**, **Otomatis (direkomendasikan — bitpool tertinggi yang didukung dalam batas EDR 3M)**, **EDR 3M · Kualitas tertinggi (618 / 648 kbps)**, **EDR 3M · Stabil (552 / 600 kbps, bitpool 47)**, atau **EDR 2M · Stabil (453 / 492 kbps, bitpool 38)**.
-  - **Perpindahan encoder standar (perangkat lunak AOSP) vs. offload Samsung**: Karena ADSP Samsung hanya mendukung Joint Stereo dan Mono untuk SBC, mengaktifkan SBC XQ hanya memindahkan SBC ke encoder perangkat lunak AOSP sambil tetap mempertahankan offload ADSP untuk codec lainnya. Patch Bluetooth Audio HAL dari Companion juga membuka pembatasan **Dual Channel (mode kanal) dan sample rate (44,1 / 48 kHz)**. Perangkat yang tidak mendukung, bitpool tidak mencukupi, atau konfigurasi yang ditolak akan otomatis kembali ke SBC standar.
+  - **Peralihan langsung encoder standar (perangkat lunak AOSP) vs. offload Samsung**: Karena ADSP Samsung hanya mendukung Joint Stereo dan Mono untuk SBC, gerbang offload dinamis mengalihkan hanya SBC secara langsung antara encoder perangkat lunak AOSP dan offload Samsung — perubahan mode maupun ON/OFF (SBC standar ⇔ SBC XQ) langsung beralih seketika tanpa memulai ulang Bluetooth (OFF/ON), sambil tetap mempertahankan offload ADSP untuk codec lainnya (hanya pada lingkungan yang belum mendukung, banner sinkronisasi akan memberikan panduan). Patch Bluetooth Audio HAL dari Companion juga membuka pembatasan **Dual Channel (mode kanal) dan sample rate (44,1 / 48 kHz)**. Perangkat yang tidak mendukung, bitpool tidak mencukupi, atau konfigurasi yang ditolak akan otomatis kembali ke SBC standar.
 - **aptX Adaptive & aptX Lossless (eksperimental)**: Pasang modul Companion bawaan untuk mengaktifkan **aptX Adaptive (44,1 / 48 / 96 kHz)** dan **aptX Lossless (QHS, 44,1 kHz)** menggunakan Snapdragon ADSP.
 - **Stabilitas QHS / aptX Adaptive & pemulihan koneksi**:
   - Pelacakan respons konfigurasi A2DP Samsung dan logika percobaan ulang yang disempurnakan memungkinkan pemulihan otomatis saat negosiasi AVDTP aptX Adaptive gagal serta sinkronisasi status QHS yang akurat.
   - **Pemulihan fallback speaker untuk multipoint, koneksi pertama setelah reboot, dan peralihan SBC XQ**: Mendeteksi kegagalan pendaftaran output A2DP yang menyebabkan audio jatuh ke speaker ponsel (termasuk saat koneksi pertama setelah reboot, multipoint, perpindahan SBC XQ, dan panggilan VoIP) lalu secara otomatis memulihkan rute audio Bluetooth.
-  - **Mulai ulang proses Bluetooth dari dalam aplikasi & banner sinkronisasi**: Menampilkan banner sinkronisasi saat pengaturan dan status Bluetooth aktif tidak selaras (seperti perpindahan encoder SBC yang tertunda atau hook belum aktif), dan memungkinkan Anda memulai ulang `com.android.bluetooth` dalam satu ketukan (memerlukan root).
-- **Offload perangkat keras ADSP**: Memperluas offload perangkat keras ADSP untuk **aptX HD**, **AAC**, dan **LDAC** demi konsumsi daya lebih rendah dan pemutaran yang stabil.
+  - **Mulai ulang proses Bluetooth dari dalam aplikasi & banner sinkronisasi**: Menampilkan banner sinkronisasi saat pengaturan dan status Bluetooth aktif tidak selaras (seperti hook belum aktif atau lingkungan yang memerlukan mulai ulang untuk peralihan jalur encoder SBC), dan memungkinkan Anda memulai ulang `com.android.bluetooth` dalam satu ketukan (memerlukan root).
+- **Offload perangkat keras ADSP & stabilisasi AVDTP**: Memperluas offload perangkat keras ADSP untuk **aptX HD**, **AAC**, dan **LDAC** demi konsumsi daya lebih rendah dan pemutaran yang stabil. Percobaan ulang otomatis generik terhadap penolakan konflik sementara pada AVDTP `SETCONFIG` mencegah fallback codec saat offload AAC maupun peralihan codec.
 - **Prioritas codec & mode latensi rendah**: Pilih urutan bawaan, prioritas kualitas tinggi, prioritas latensi rendah, atau urutan kustom, ditambah mode Latensi Rendah (LL / ULL) opsional.
 - **Peralihan cepat sample rate (kHz)**: Hook `system_server` berbasis peristiwa (nol wakeup saat idle) mencegah bisu (mute) dan fade-in yang tidak perlu saat perubahan konfigurasi A2DP. Pada perangkat yang didukung, patch Audio Policy Manager (APM) dari Companion semakin mempersingkat jeda sebelum audio kembali terdengar.
 - **Peningkatan LE Audio (eksperimental)**: Menghapus pembatasan LE Audio Samsung pada earbud dual-mode pihak ketiga (Bluetooth Classic + LE Audio). Temukan ulang dan hubungkan dalam satu ketukan tanpa perlu memasangkan ulang.
@@ -47,17 +48,17 @@ Gunakan **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, dan SBC XQ**, at
 
 | Codec | Kirim (Source) | Terima (Sink) | Offload ADSP | Persyaratan | Catatan |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | Khusus | Companion + QHS AKTIF (reboot) | **Khusus 44,1 kHz.** Memerlukan Wi-Fi 5/6 GHz (atau Wi-Fi MATI) dan headset kompatibel |
-| **aptX Adaptive** | ✅ | — | Khusus | Companion (reboot) | 44,1 / 48 / 96 kHz (24-bit). Latensi rendah (LL/ULL) hanya pada 48 kHz |
+| **aptX Lossless** | ✅ | — | Khusus | Companion + QHS AKTIF (umumnya aktif langsung tanpa reboot) | **Khusus 44,1 kHz.** Memerlukan Wi-Fi 5/6 GHz (atau Wi-Fi MATI) dan headset kompatibel |
+| **aptX Adaptive** | ✅ | — | Khusus | Companion (umumnya aktif langsung tanpa reboot) | 44,1 / 48 / 96 kHz (24-bit). Latensi rendah (LL/ULL) hanya pada 48 kHz |
 | **aptX HD** | ✅ | — | ✅ | Aplikasi saja | Mendukung offload SW dan HW |
 | **LHDC v5** | ✅ | — | — | Aplikasi saja | Membuka encoder bawaan. Termasuk patch runtime Android 17 / One UI 9 & pemilih bitrate (Auto / 500 / 900 / 1000 kbps) |
 | **Opus (A2DP)** | ✅ | ✅ | — | Aplikasi saja | Didukung untuk pengiriman dan penerimaan |
 | **LDAC** | ✅ (bawaan) | — | ✅ (opsional) | Aplikasi saja (\*) | \*Companion disarankan untuk semua mode kualitas (offload mati secara default) |
 | **AAC** | ✅ (bawaan) | ✅ | ✅ | Aplikasi saja | Mendukung penerimaan kualitas tinggi dari iPhone / Mac |
-| **SBC XQ** | ✅ (opt-in) | — | — (AOSP SW) | Aplikasi saja (restart BT saat pindah) | Dual Channel hingga 618 / 648 kbps (44,1 / 48 kHz); dapat dialihkan dengan SBC standar |
+| **SBC XQ** | ✅ (opt-in) | — | — (AOSP SW) | Aplikasi saja (peralihan langsung) | Dual Channel hingga 618 / 648 kbps (44,1 / 48 kHz); dapat dialihkan dengan SBC standar |
 | **aptX / SBC / SSC** | ✅ (bawaan) | Hanya SBC ✅ | ✅ (bawaan) | Aplikasi saja | Codec bawaan tetap tersedia sepenuhnya |
 
-- Codec yang dibuka juga muncul di Opsi Pengembang (**Codec Audio Bluetooth**), dan sample rate (44,1 / 48 / 96 kHz) dapat diganti langsung saat pemutaran berlangsung.
+- Codec yang dibuka juga muncul di tab **Kontrol audio** dan Opsi Pengembang (**Codec Audio Bluetooth**), serta sample rate (44,1 / 48 / 96 kHz) dapat diganti langsung saat pemutaran berlangsung.
 - Untuk perilaku mendetail, batasan, dan data pengukuran ADSP perangkat nyata dari aptX Adaptive / Lossless, lihat [aptX Adaptive / Lossless (QHS) Specifications & Constraints](APTX_ADAPTIVE_LOSSLESS_SPECS.en.md).
 
 **LE Audio / HFP**
@@ -98,11 +99,11 @@ Gunakan **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, dan SBC XQ**, at
 ## Menggunakan Companion (Opsional)
 
 1. Di tab **Pengaturan** aplikasi pada bagian **aptX Adaptive (R2.1 / R2.2)**, ketuk **Pasang modul bawaan** dan berikan izin root.
-2. Lakukan **reboot penuh** dari banner di bagian atas Pengaturan (soft reboot tidak akan menerapkan HAL).
-   - Patch APM untuk peralihan cepat diterapkan pada perangkat yang didukung. Periksa `apm_fast_switch` di bawah `[Snapshot]` dalam laporan diagnostik untuk melihat statusnya.
-3. Untuk menggunakan aptX Adaptive, aktifkan **aptX Adaptive (R2.1 / R2.2)**, matikan/nyalakan Bluetooth, lalu sambungkan headphone yang kompatibel.
-4. Untuk mencoba **aptX Lossless (QHS, eksperimental)**, aktifkan **aptX Lossless** di layar yang sama dan lakukan **reboot penuh** sekali lagi.
-   - **Tidak ada partisi fisik atau firmware bertanda tangan yang pernah diubah.** Semuanya berjalan melalui overlay di memori (aman untuk temproot), dan mematikannya lalu reboot akan mengembalikan pengaturan bawaan.
+2. Companion umumnya **diterapkan langsung di tempat dengan 0 kali reboot perangkat** (tanpa perlu reboot penuh maupun soft reboot) berkat `mount --bind` serta mulai ulang otomatis Audio HAL, `audioserver`, dan proses Bluetooth (reboot hanya akan dipandu pada lingkungan yang tidak dapat menerapkan secara langsung).
+   - Patch APM untuk peralihan cepat juga diterapkan pada perangkat yang didukung. Periksa `apm_fast_switch` di bawah `[Snapshot]` dalam laporan diagnostik untuk melihat statusnya.
+3. Untuk menggunakan aptX Adaptive, aktifkan **aptX Adaptive (R2.1 / R2.2)** lalu sambungkan headphone yang kompatibel (sambungkan ulang bila sudah terhubung).
+4. Untuk mencoba **aptX Lossless (QHS, eksperimental)**, aktifkan **aptX Lossless** di layar yang sama — QHS juga **diterapkan langsung di tempat tanpa perlu reboot** melalui `mount --bind` dan mulai ulang otomatis Audio HAL / `audioserver` / Bluetooth (reboot hanya dipandu apabila penerapan langsung tidak tersedia di lingkungan Anda).
+   - **Partisi sistem fisik maupun firmware bertanda tangan sama sekali tidak diubah.** Semuanya berjalan melalui sistem overlay di memori sehingga nyaman dan aman bahkan pada lingkungan **temproot** (mematikannya atau melakukan reboot akan mengembalikan pengaturan bawaan).
    - Saat memutar musik, buka **Diagnostik** lalu ketuk **Tangkap data ADSP langsung (3 dtk)** untuk melihat status QHS, level Bluetooth, dan status encoder Lossless secara langsung.
 
 ---
@@ -111,7 +112,7 @@ Gunakan **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, dan SBC XQ**, at
 
 - **Gunakan Wi-Fi 5 GHz / 6 GHz (atau matikan Wi-Fi) untuk aptX Lossless / bitrate tinggi 96 kHz**: Tetap terhubung ke Wi-Fi 2,4 GHz mengaktifkan koeksistensi Bluetooth dan membatasi level tautan, sehingga menghalangi Lossless dan membatasi bitrate 96 kHz.
 - **Mode Latensi Rendah (LL / ULL) hanya bekerja pada 48 kHz**: 44,1 kHz (Lossless) dan 96 kHz otomatis memakai mode HQ. Matikan jika audio sering terputus.
-- **Mengalihkan SBC XQ**: Saat menyalakan atau mematikan SBC XQ, ikuti petunjuk di banner sinkronisasi untuk memulai ulang proses Bluetooth agar SBC berpindah dengan bersih antara encoder perangkat lunak AOSP dan offload bawaan Samsung.
+- **Mengalihkan SBC XQ**: Pada lingkungan yang mendukung gerbang offload dinamis, menyalakan/mematikan SBC XQ (SBC standar ⇔ SBC XQ) serta mengganti mode langsung diterapkan seketika tanpa memulai ulang Bluetooth (hanya pada lingkungan yang belum mendukung, banner sinkronisasi akan memandu untuk memulai ulang proses Bluetooth).
 - **Batas slot penerima (A2DP Sink)**: Jika seluruh 8 codec pengirim (Source) diaktifkan, sisi penerima (Sink) hanya dapat mengiklankan **SBC + satu codec lainnya (default AAC)**. Nonaktifkan satu codec pengirim yang dibuka bila Anda ingin mengaktifkan AAC dan Opus sekaligus untuk penerimaan.
 - **Pemecahan masalah**: Jika audio berhenti atau berperilaku tidak normal, matikan tombol terkait lalu mulai ulang proses Bluetooth, atau atur ulang perlindungan crash di **Diagnostik**. Menghapus modul dan melakukan reboot selalu mengembalikan perilaku bawaan pabrik.
 
@@ -139,7 +140,7 @@ Atur `GALAXY_CODEC_SIGNING_PROPERTIES` ke file properti penandatanganan eksterna
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Uji unit C++ native (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) berada di `app/src/test/cpp`.
+Uji unit C++ native (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `AvdtTransientRetryTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) berada di `app/src/test/cpp`.
 
 </details>
 

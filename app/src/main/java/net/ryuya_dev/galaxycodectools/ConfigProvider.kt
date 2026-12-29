@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 // 設定の保存と Bluetooth・システムサーバーへの受け渡しに同じキーを使う。
 internal const val SINK_OPUS_KEY = "unlockSinkOpus"
@@ -36,6 +37,25 @@ class ConfigProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
+        if (method == TAKE_AUDIO_COMMAND || method == REPORT_LIVE_AUDIO || method == TAKE_LE_AUDIO_PROBE) {
+            if (uid != Process.myUid() && !(uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth")) {
+                throw SecurityException("UID $uid")
+            }
+            return when (method) {
+                TAKE_AUDIO_COMMAND -> {
+                    val pending = pendingAudioCommand.getAndSet(null) ?: return null
+                    if (SystemClock.elapsedRealtime() < pending.deadline) pending.command.toBundle() else null
+                }
+                REPORT_LIVE_AUDIO -> {
+                    LiveAudioStore.update(LiveAudioState.fromBundle(extras ?: return null))
+                    Bundle.EMPTY
+                }
+                else -> {
+                    val deadline = probeRequestDeadline.getAndSet(0L)
+                    if (SystemClock.elapsedRealtime() < deadline) Bundle.EMPTY else null
+                }
+            }
+        }
         if (method == "report_system") {
             if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && isSystemCaller())) {
                 throw SecurityException("UID $uid")
@@ -96,10 +116,6 @@ class ConfigProvider : ContentProvider() {
             throw SecurityException("UID $uid")
         }
         return when (method) {
-            TAKE_LE_AUDIO_PROBE -> {
-                val deadline = probeRequestDeadline.getAndSet(0L)
-                if (SystemClock.elapsedRealtime() < deadline) Bundle.EMPTY else null
-            }
             "read" -> store.read().apply {
                 if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
                     val report = store.snapshot()
@@ -147,6 +163,22 @@ class ConfigProvider : ContentProvider() {
         internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
         internal val LE_AUDIO_PROBE: Uri = URI.buildUpon().appendPath("le_audio_probe").build()
         internal const val TAKE_LE_AUDIO_PROBE = "take_le_audio_probe"
+        internal val AUDIO_COMMAND: Uri = URI.buildUpon().appendPath("audio_command").build()
+        internal const val TAKE_AUDIO_COMMAND = "take_audio_command"
+        internal const val REPORT_LIVE_AUDIO = "report_live_audio"
+
+        private class PendingAudioCommand(val command: AudioControlCommand, val deadline: Long)
+        private val pendingAudioCommand = AtomicReference<PendingAudioCommand?>()
+
+        internal fun enqueueAudioCommand(command: AudioControlCommand, notify: () -> Unit): Result<Long> {
+            val pending = PendingAudioCommand(command, SystemClock.elapsedRealtime() + 10_000L)
+            pendingAudioCommand.set(pending)
+            // 通知の失敗で、その後に送られた別の操作まで取り消さない。
+            return runCatching {
+                notify()
+                command.seq
+            }.onFailure { pendingAudioCommand.compareAndSet(pending, null) }
+        }
 
         // URI の通知だけでは送信元を確認できない。画面での操作をアプリ側で一度だけ受け付ける。
         private val probeRequestDeadline = AtomicLong()

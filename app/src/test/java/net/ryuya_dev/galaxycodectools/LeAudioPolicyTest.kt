@@ -14,10 +14,13 @@ import net.ryuya_dev.galaxycodectools.LeAudioPolicy.CODEC_VENDOR_SPECIFIC
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.FRAME_10000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.FRAME_20000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.FRAME_7500
+import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_8000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_16000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_24000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_32000
+import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_44100
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_48000
+import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_88200
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_96000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.selectPreferredOutput
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.selectPreferredOutputs
@@ -59,6 +62,85 @@ class LeAudioPolicyTest {
     private val bassUuid = "0000184F-0000-1000-8000-00805F9B34FB"
     private val batteryUuid = "0000180f-0000-1000-8000-00805f9b34fb"
 
+    @Test fun manualOutputsResolveOnlyCombinationsWithinTheSameCapability() {
+        val combined = lc3.copy(sampleRate = SAMPLE_RATE_8000 or SAMPLE_RATE_16000 or SAMPLE_RATE_24000 or
+            SAMPLE_RATE_32000 or SAMPLE_RATE_48000,
+            frameDuration = FRAME_7500 or FRAME_10000, octetsPerFrame = 0)
+        val choices = LeAudioPolicy.manualOutputs(listOf(combined, hiRes, combined, lc3))
+        assertEquals(3, choices.size)
+        assertTrue(choices.any { it.matchesCurrent(lc3.copy(frameDuration = FRAME_7500, octetsPerFrame = 90)) })
+        assertTrue(choices.all { it.priority == LeAudioPolicy.CODEC_PRIORITY_HIGHEST })
+        assertTrue(choices.any { it.matchesCurrent(lc3) })
+        assertTrue(choices.any { it.matchesCurrent(hiRes) })
+        assertFalse(choices.any { it.sampleRate == SAMPLE_RATE_96000 && it.frameDuration == FRAME_7500 })
+        assertFalse(choices.any { it.codecType == CODEC_LC3 && it.bitsPerSample == BITS_PER_SAMPLE_24 })
+    }
+
+    private val voiceOutputs = listOf(SAMPLE_RATE_8000, SAMPLE_RATE_16000, SAMPLE_RATE_24000, SAMPLE_RATE_32000)
+        .map { lc3.copy(sampleRate = it, octetsPerFrame = if (it == SAMPLE_RATE_8000) 20 else 0) }
+
+    @Test fun mediaRatesExcludeVoiceOutputsFromManualChoicesAndAllFallbacks() {
+        for (rate in listOf(SAMPLE_RATE_44100, SAMPLE_RATE_48000, SAMPLE_RATE_88200, SAMPLE_RATE_96000)) {
+            val long = lc3.copy(sampleRate = rate)
+            val short = long.copy(frameDuration = FRAME_7500, octetsPerFrame = 90)
+            val selectable = voiceOutputs + listOf(short, long)
+            val manual = LeAudioPolicy.manualOutputs(selectable)
+            assertEquals(listOf(rate to FRAME_7500, rate to FRAME_10000), manual.map { it.sampleRate to it.frameDuration })
+            // 現在のレートによる下限がなくても、再試行の最後まで通話用レートを使わない。
+            for (mode in listOf(LOW_LATENCY, HIGH_QUALITY)) {
+                val targets = selectPreferredOutputs(selectable, null, mode, false)
+                assertEquals(listOf(rate, rate), targets.map { it.sampleRate })
+            }
+        }
+    }
+
+    @Test fun voiceOnlyDevicesKeepAllRatesForManualAndAutomaticSelection() {
+        val rates = voiceOutputs.map { it.sampleRate }.toSet()
+        assertEquals(rates, LeAudioPolicy.manualOutputs(voiceOutputs).map { it.sampleRate }.toSet())
+        for (mode in listOf(LOW_LATENCY, HIGH_QUALITY)) {
+            assertEquals(rates, selectPreferredOutputs(voiceOutputs, null, mode, false).map { it.sampleRate }.toSet())
+            // 無効なコーデックやロック中の Opus はメディア出力として数えない。
+            val selectable = voiceOutputs + opus + lc3.copy(codecType = LeAudioPolicy.CODEC_INVALID)
+            assertEquals(rates, selectPreferredOutputs(selectable, null, mode, false).map { it.sampleRate }.toSet())
+        }
+    }
+
+    @Test fun manualOutputRetainsCurrentValuesOnlyInsideTheAdvertisedRange() {
+        val range = lc3.copy(channelCount = CHANNEL_COUNT_1 or CHANNEL_COUNT_2,
+            octetsPerFrame = 0, minOctetsPerFrame = 100, maxOctetsPerFrame = 155)
+        val output = LeAudioPolicy.manualOutputs(listOf(range), lc3).single()
+        assertTrue(output.matchesCurrent(lc3))
+        assertEquals("LC3 · 48 kHz · 16 bit · 10 ms · 96 kbps", LeAudioPolicy.outputLabel(output))
+        assertEquals("Opus Hi-Res · 96 kHz · 24 bit · 10 ms", LeAudioPolicy.outputLabel(hiRes, bitrate = false))
+        val outsideRange = lc3.copy(octetsPerFrame = 160)
+        assertEquals(155, LeAudioPolicy.manualOutputs(listOf(range), outsideRange).single().octetsPerFrame)
+    }
+
+    @Test fun manualOutputComparisonIncludesVendorButIgnoresPriorityAndCapabilityBounds() {
+        val output = vendor.copy(vendorLabel = "aptX Lite")
+        assertTrue(output.matchesManualOutput(output.copy(priority = 0, maxOctetsPerFrame = 155)))
+        assertFalse(output.matchesManualOutput(output.copy(vendorLabel = "aptX Adaptive LE")))
+        assertFalse(output.matchesManualOutput(output.copy(octetsPerFrame = 100)))
+        assertFalse(output.matchesManualOutput(null))
+    }
+
+    @Test fun manualOutputPairsInputByCodecAndDurationAndCanBeCleared() {
+        val selectable = listOf(lc3.copy(bitsPerSample = BITS_PER_SAMPLE_16 or BITS_PER_SAMPLE_24,
+            frameDuration = FRAME_7500 or FRAME_10000, channelCount = CHANNEL_COUNT_1 or CHANNEL_COUNT_2,
+            octetsPerFrame = 0))
+        val output = LeAudioPolicy.manualOutputs(selectable).single {
+            it.bitsPerSample == BITS_PER_SAMPLE_24 && it.frameDuration == FRAME_7500
+        }
+        assertEquals(CHANNEL_COUNT_1, output.channelCount)
+        assertEquals(90, output.octetsPerFrame)
+        val microphone = lc3.copy(sampleRate = SAMPLE_RATE_16000, frameDuration = FRAME_7500,
+            octetsPerFrame = 0, priority = -1)
+        val input = LeAudioPolicy.selectMatchingInput(listOf(hiRes, lc3, microphone), opus, output)
+        assertEquals(microphone.copy(priority = 0, octetsPerFrame = 30), input)
+        val clear = LeAudioPolicy.clearPreferenceSpec(output)
+        assertEquals(LeAudioCodecSpec(CODEC_LC3, priority = LeAudioPolicy.CODEC_PRIORITY_DISABLED), clear)
+    }
+
     @Test fun highQualityReplacesAllSubgroupsWithoutChangingStockArray() {
         val stock = intArrayOf(0, 1, -1, 2)
         assertSame(stock, LeAudioPolicy.enforceBroadcastHighQuality(false, stock))
@@ -96,6 +178,19 @@ class LeAudioPolicyTest {
             assertTrue(LeAudioPolicy.hasBassUuid(listOf(batteryUuid, uuid)))
             assertFalse(LeAudioPolicy.hasLeAudioUuid(listOf(uuid)))
             assertTrue(LeAudioPolicy.hasLeAudioOrBassUuid(listOf(batteryUuid, uuid)))
+        }
+    }
+
+    @Test fun classicAudioUuidsMatchOnlyTheAdvertisedProfileIgnoringCase() = with(LeAudioPolicy) {
+        val sink = "0000110B-0000-1000-8000-00805F9B34FB"
+        val hfp = "0000111E-0000-1000-8000-00805F9B34FB"
+        assertTrue(hasA2dpSinkUuid(listOf(ascsUuid, sink)))
+        assertFalse(hasHfpUuid(listOf(ascsUuid, sink)))
+        assertTrue(hasHfpUuid(listOf(ascsUuid, hfp)))
+        assertFalse(hasA2dpSinkUuid(listOf(ascsUuid, hfp)))
+        for (uuids in listOf(emptyList(), listOf(ascsUuid, bassUuid, "110b", "111e"))) {
+            assertFalse(hasA2dpSinkUuid(uuids))
+            assertFalse(hasHfpUuid(uuids))
         }
     }
 
@@ -272,6 +367,30 @@ class LeAudioPolicyTest {
                 assertEquals(expected, LeAudioPolicy.selectMatchingInput(listOf(spec), null, output).octetsPerFrame)
             }
         }
+    }
+
+    @Test fun inputPrefersTheOutputRateEvenWhen48kHasHigherPriority() {
+        val rates = listOf(SAMPLE_RATE_16000 to 40, SAMPLE_RATE_24000 to 60, SAMPLE_RATE_32000 to 80)
+        val inputs = listOf(lc3) + rates.map { (rate, _) ->
+            lc3.copy(sampleRate = rate, priority = 0, octetsPerFrame = 0)
+        }
+        for ((rate, octets) in rates) {
+            val output = lc3.copy(sampleRate = rate, octetsPerFrame = octets)
+            val input = LeAudioPolicy.selectMatchingInput(inputs, lc3, output)
+            assertEquals(output.copy(priority = 0), input)
+        }
+    }
+
+    @Test fun inputResolvesCombinedRatesToTheOutputOrTheHighestAvailableRate() {
+        val mask = SAMPLE_RATE_16000 or SAMPLE_RATE_24000 or SAMPLE_RATE_32000 or SAMPLE_RATE_48000
+        val combined = lc3.copy(sampleRate = mask, octetsPerFrame = 0)
+        for (rate in listOf(SAMPLE_RATE_16000, SAMPLE_RATE_24000, SAMPLE_RATE_32000)) {
+            val output = lc3.copy(sampleRate = rate)
+            assertEquals(rate, LeAudioPolicy.selectMatchingInput(listOf(lc3, combined), null, output).sampleRate)
+            assertEquals(rate, LeAudioPolicy.selectMatchingInput(emptyList(), combined, output).sampleRate)
+        }
+        val other = lc3.copy(sampleRate = SAMPLE_RATE_96000)
+        assertEquals(SAMPLE_RATE_48000, LeAudioPolicy.selectMatchingInput(listOf(combined), null, other).sampleRate)
     }
 
     @Test fun inputPrefersMatchingFrameBeforeRateAndNormalizesMasksAndPriority() {

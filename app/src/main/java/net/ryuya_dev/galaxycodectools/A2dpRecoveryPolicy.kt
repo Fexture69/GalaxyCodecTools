@@ -1,6 +1,30 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothProfile
+
+/** 接続中に明示選択された SBC だけを、優先度変更に伴う自動同期から保護する。 */
+internal class ExplicitSbcGuard<D : Any> {
+    private val devices = mutableSetOf<D>()
+
+    @Synchronized fun onCodecPreference(device: D, codecIndex: Int, priority: Int) {
+        if (codecIndex != 0) devices.remove(device)
+        else if (priority == BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST) devices.add(device)
+    }
+
+    @Synchronized fun shouldSuppressEnableOptionalCodecs(device: D, inOptionalCodecSync: Boolean): Boolean {
+        if (inOptionalCodecSync) return device in devices
+        // OS の HD オーディオ設定などからの明示操作を優先する。
+        devices.remove(device)
+        return false
+    }
+
+    @Synchronized fun onDeviceDisconnected(device: D?) {
+        if (device == null) devices.clear() else devices.remove(device)
+    }
+
+    @Synchronized fun clear() = devices.clear()
+}
 
 /** A2DP 出力の初回登録で形式を補い、登録に失敗した場合は再試行の可否を判定する。 */
 internal object A2dpRecoveryPolicy {

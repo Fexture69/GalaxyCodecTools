@@ -2,6 +2,7 @@
 #include "Lhdcv5RuntimePatch.h"
 #include "AptxAdaptiveCodec.h"
 #include "AptxLlCodec.h"
+#include "AvdtTransientRetry.h"
 #include "NativeHookApi.h"
 #include "NativeEvents.h"
 #include <cinttypes>
@@ -170,6 +171,7 @@ std::atomic<AvdtScbAbort> avdtScbSndAbort{};
 std::atomic<uint64_t> avdtRejAbortHits{};
 using DisableCurrentCodecFn = bool (*)(void *, const void *, uint8_t *, uint8_t *);
 std::atomic<DisableCurrentCodecFn> originalDisableCurrentCodec{};
+GenericAvdtTransientRetry genericTransientRetry;
 std::atomic<uint64_t> avdtRejHits{}, avdtRspHits{};
 std::atomic<uint64_t> avdtLastRejection{}, adLastRejection{}, adRejHits{}, adRspHits{};
 std::atomic<uint64_t> halCalls{}, nullOrigHits{}, adCreateFail{}, sinkAacCtorFail{};
@@ -199,8 +201,11 @@ template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args.
 }
 
 using SbcSetCodecConfig = uint8_t (*)(void *, Info, bool, uint8_t *);
+using IsCodecOffloadingEnabledFn = bool (*)(const void *codecConfig);
 std::atomic<SbcSetCodecConfig> originalSbcSetCodecConfig{};
 std::atomic<void (*)(void *)> originalSbcEncoderInit{};
+std::array<std::atomic<IsCodecOffloadingEnabledFn>, 3> originalIsCodecOffloading{};
+std::atomic<uint64_t> sbcXqOffloadGateHits{};
 std::atomic<SbcXqMode> sbcXqMode{SbcXqMode::Off};
 std::atomic<bool> sbcXqOffload{false};
 std::atomic<bool> sbcXqAutoFallback{}, sbcXqPeerDual{};
@@ -222,6 +227,28 @@ bool sbcXqHooksReady() {
 SbcXqMode effectiveSbcXqMode() {
   const auto mode = sbcXqMode.load();
   return mode != SbcXqMode::Off && sbcXqHooksReady() ? mode : SbcXqMode::Off;
+}
+
+bool sbcXqOffloadGateReady() {
+  if (!ready.load() || !targets.hasSbcOffloadGate()) return false;
+  for (size_t i = 0; i < targets.isCodecOffloadingEnabledCount; ++i)
+    if (!originalIsCodecOffloading[i].load()) return false;
+  return true;
+}
+
+// Java 側の経路変更通知を待つ間も、Dual Channel の SBC を ADSP に渡さない。
+template<size_t Slot>
+bool isCodecOffloadingEnabledHook(const void *codecConfig) {
+  if (effectiveSbcXqMode() != SbcXqMode::Off && enabled() && codecConfig && !sbcXqAutoFallback.load()) {
+    // AIDL と HIDL のどちらも先頭の 32 ビットが種別で、SBC は 1。
+    int32_t codecType;
+    std::memcpy(&codecType, codecConfig, sizeof(codecType));
+    if (codecType == 1) {
+      ++sbcXqOffloadGateHits;
+      return false;
+    }
+  }
+  return delegate(originalIsCodecOffloading[Slot], codecConfig);
 }
 
 void clearSbcXqNegotiation(const char *reason) {
@@ -251,7 +278,7 @@ uint8_t sbcSetCodecConfigHook(void *self, Info peerCodecInfo, bool isCapability,
   const auto orig = loadOriginal(originalSbcSetCodecConfig);
   if (!orig) return 0xff;
   const auto status = orig(self, peerCodecInfo, isCapability, resultCodecConfig);
-  if (!enabled() || !self || !targets.hasSbcSetCodecConfig() || sbcXqMode == SbcXqMode::Off) return status;
+  if (sbcXqMode == SbcXqMode::Off || !enabled() || !self || !targets.hasSbcSetCodecConfig()) return status;
   auto *object = static_cast<uint8_t *>(self);
   if (!object[targets.sbcIsSourceOff]) return status;
   std::lock_guard lock(sbcXqMutex);
@@ -350,7 +377,7 @@ void adjustSbcXqHal(uint8_t *hal, SbcXqHalRestore *restore = nullptr) {
 void sbcEncoderInitHook(void *params) {
   const auto orig = loadOriginal(originalSbcEncoderInit);
   if (!orig) return;
-  if (!enabled() || !params || effectiveSbcXqMode() == SbcXqMode::Off || sbcXqAutoFallback) return orig(params);
+  if (effectiveSbcXqMode() == SbcXqMode::Off || !enabled() || !params || sbcXqAutoFallback) return orig(params);
   // ソフトウェアエンコーダーには再計算前に kbps とビットプールを渡す。
   auto *bytes = static_cast<uint8_t *>(params);
   const auto read = [bytes](size_t offset) {
@@ -559,12 +586,12 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
     const size_t size = compact && p[0] == 7 ? std::min<size_t>(p[1], avdtCodecSize - 1) : p[1];
     if (size > len - 2) return {};
     if (p[0] == 7) {
-      if (found.losc || size < 2 || (p[2] >> 4)) return {};
-      found = {p[3], p[1], compact && isCapabilityTlv(p, size + 2)};
+      if (found.losc) return {};
+      const auto id = codecIdFromA2dpInfo(p + 1);
+      if (id == unknownCodec) return {};
+      found = {id, p[1], compact && isCapabilityTlv(p, size + 2)};
       if (p[3] == 0 && size >= 6) found.sbcDual = (p[4] & 15) == 4 && p[7] >= 38;
       if (p[3] == 0xff) {
-        if (size < 8) return {};
-        for (unsigned i = 0; i < 6; ++i) found.id |= uint64_t(p[4 + i]) << (8 * (i + 1));
         // 能力広告で直前の送信設定を上書きしない。LL は展開せずにそのまま判別できる。
         if (compact && found.id == vendorCodec(0x0a, 0x02)) found.isCap = isAptxLlCapabilityInfo(p + 1);
         // 周波数とビット深度が一つずつ選択されていない広告では Dual Audio を維持する。
@@ -646,10 +673,16 @@ MediaCodecId currentCodec() {
   return {processingCodec == unknownCodec ? lastTxCodec.load() : processingCodec};
 }
 
+uint64_t avdtNowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 void avdtSetconfigRejHook(void *scb, Info data) {
   if (enabled()) {
     const auto codec = currentCodec();
     ++avdtRejHits;
+    bool sbcXqFallbackTriggered = false;
     if (lastTxCodec == 0 && codec.id == 0 && data && isAvdtConfigSignal(data[4]) &&
         effectiveSbcXqMode() != SbcXqMode::Off) {
       std::lock_guard lock(sbcXqMutex);
@@ -657,12 +690,18 @@ void avdtSetconfigRejHook(void *scb, Info data) {
       sbcXqPending = false;
       if (wasPending && sbcXqNegotiatedBp >= 38 && shouldSbcXqFallbackOnAvdtRej(data[0], data[1], data[4])) {
         sbcXqAutoFallback = true;
+        sbcXqFallbackTriggered = true;
         ++sbcXqRejHits;
         recordEvent("SBC_XQ_REJ", "bp=%d err=%02x param=%02x sig=%u", sbcXqNegotiatedBp.load(),
                     unsigned(data[0]), unsigned(data[1]), unsigned(data[4]));
         clearSbcXqNegotiation("auto_fallback");
       }
     }
+    // SBC XQ が今回の拒否で純正設定に戻る場合は、以前の拒否も引き継がない。
+    if (data && !codec.adaptive() && codec.id != unknownCodec && !sbcXqFallbackTriggered)
+      genericTransientRetry.noteRejection(codec.id, data[0], data[1], data[4], data[2], avdtNowMs());
+    else
+      genericTransientRetry.noteResponse();
     // 応答構造体の先頭 5 バイトだけを読み、別の通知と混ざらないよう一括で公開する。
     uint64_t fields = 0;
     if (data) {
@@ -695,6 +734,7 @@ void avdtSetconfigRejHook(void *scb, Info data) {
 
 void avdtSetconfigRspHook(void *scb, Info data) {
   if (enabled()) {
+    genericTransientRetry.noteResponse();
     const auto codec = currentCodec();
     const auto hits = ++avdtRspHits;
     if (lastTxCodec == 0 && codec.id == 0 && effectiveSbcXqMode() != SbcXqMode::Off) {
@@ -715,6 +755,15 @@ bool btaAvCoDisableCurrentCodecHook(void *btaAvCo, const void *peerAddress, uint
   // 構成の一時拒否の直後だけ、純正の再オープン処理に同じコーデックと SEP を渡す。
   if (adaptiveEnabled() && codecInfo && isAptxAdaptiveCodecInfo(codecInfo) && consumeAptxAdaptiveTransientRetry())
     return true;
+  if (enabled() && codecInfo && !isAptxAdaptiveCodecInfo(codecInfo)) {
+    const auto codecId = codecIdFromA2dpInfo(codecInfo);
+    GenericAvdtTransientRetry::ConsumedRetry consumed;
+    if (genericTransientRetry.consume(codecId, avdtNowMs(), &consumed)) {
+      recordEvent("AVDT_REJ_RETRY", "codec=%s count=%u err=%02x/%02x sig=%u", MediaCodecId{codecId}.name().data(),
+                  consumed.count, unsigned(consumed.errCode), unsigned(consumed.errParam), unsigned(consumed.sigId));
+      return true;
+    }
+  }
   return delegate(originalDisableCurrentCodec, btaAvCo, peerAddress, codecInfo, sepInfoIdx);
 }
 
@@ -1599,6 +1648,19 @@ void installAptxLlHooks(const AptxAdaptiveTargets &t) noexcept {
   recordEvent("HOOK", "ll=%s rc=%d patch=%s", tx.step, tx.rc, sourceLoopPatchError.load());
 }
 
+void installSbcXqHooks(const Transaction &required) noexcept {
+  installDiagnostic("sbcEncoderInit", targets.sbcEncoderInit, sbcEncoderInitHook, originalSbcEncoderInit, required);
+  if (targets.hasSbcSetCodecConfig())
+    installDiagnostic("sbcSetCodecConfig", targets.sbcSetCodecConfig,
+                      sbcSetCodecConfigHook, originalSbcSetCodecConfig, required);
+  if (!targets.hasSbcOffloadGate()) return;
+  constexpr std::array hooks{isCodecOffloadingEnabledHook<0>, isCodecOffloadingEnabledHook<1>,
+                             isCodecOffloadingEnabledHook<2>};
+  for (size_t i = 0; i < targets.isCodecOffloadingEnabledCount; ++i)
+    installDiagnostic("IsCodecOffloadingEnabled", targets.isCodecOffloadingEnabled[i],
+                      hooks[i], originalIsCodecOffloading[i], required);
+}
+
 // どの機能を先に有効にしても、フック前の探索結果を再利用する。
 void attemptPlaybackHooks() noexcept {
   if (!enabled()) return;
@@ -1626,10 +1688,7 @@ void attemptPlaybackHooks() noexcept {
     if (adaptive.hasHalConfig())
       installDiagnostic("a2dpCodecToHalConfig", adaptive.a2dpCodecToHalConfig,
                         a2dpCodecToHalConfigHook, originalHalConfig, {});
-    installDiagnostic("sbcEncoderInit", targets.sbcEncoderInit, sbcEncoderInitHook, originalSbcEncoderInit, {});
-    if (targets.hasSbcSetCodecConfig())
-      installDiagnostic("sbcSetCodecConfig", targets.sbcSetCodecConfig,
-                        sbcSetCodecConfigHook, originalSbcSetCodecConfig, {});
+    if (!sbcXqHooksReady()) installSbcXqHooks({});
   }
   if (wantLl) {
     aptxLlExamined = true;
@@ -1747,6 +1806,8 @@ void installTargets() noexcept {
                         sysPropOptionalBoolHook, originalSysPropOptionalBool, tx);
       installDiagnostic("osiPropGetBool", targets.osiPropGetBool,
                         osiPropGetBoolHook, originalOsiPropGetBool, tx);
+      // 起動時にオフでも、後から SBC の経路を切り替えられるようにする。
+      installSbcXqHooks(tx);
       attemptPlaybackHooks();
       attemptLhdcv5RuntimePatches();
       return;
@@ -1824,6 +1885,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   if (!master) {
     masterEnabled = false;
     lastTxCodec = unknownCodec;
+    genericTransientRetry.reset();
     resetSbcXq(SbcXqMode::Off);
     resetAptxAdaptiveNegotiation("disabled");
   }
@@ -1844,8 +1906,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq(
     JNIEnv *, jclass, jint mode) {
   const auto next = mode >= int(SbcXqMode::Auto) && mode <= int(SbcXqMode::Xq452)
       ? static_cast<SbcXqMode>(mode) : SbcXqMode::Off;
+  const bool wasOff = sbcXqMode.load() == SbcXqMode::Off;
   resetSbcXq(next);
-  if (next != SbcXqMode::Off && !sbcXqHooksReady()) requestInstall();
+  // 常設のフックが揃っている場合も、有効化時に再生経路の診断を開始する。
+  if (next != SbcXqMode::Off && (wasOff || !sbcXqHooksReady())) requestInstall();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1919,6 +1983,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdapti
   const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
   resetAptxAdaptiveNegotiation(text && *text ? text : "reset");
   if (text) env->ReleaseStringUTFChars(reason, text);
+  genericTransientRetry.reset();
   std::lock_guard lock(sbcXqMutex);
   resetSbcXqNegotiation();
 }
@@ -1995,6 +2060,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
       "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
       "sbc_xq_ready=%d;sbc_xq_sw_ready=%d;sbc_xq_hal_ready=%d;sbc_xq_mode=%d;sbc_xq_offload=%d;"
+      "sbc_xq_offload_gate_ready=%d;sbc_xq_offload_gate_count=%zu;sbc_xq_offload_gate_hits=%" PRIu64 ";"
       "sbc_xq_hits=%" PRIu64 ";sbc_xq_hal_hits=%" PRIu64 ";sbc_xq_sw_hits=%" PRIu64 ";sbc_xq_rej_hits=%" PRIu64 ";"
       "sbc_xq_fb=%d;sbc_xq_peer_dual=%d;sbc_xq_peer_max_bp=%d;sbc_xq_target_bp=%d;"
       "sbc_xq_hal_bp=%d;sbc_xq_hal_mtu=%d;sbc_xq_sw_bp=%d;sbc_xq_kbps=%d;sbc_xq_reason=%s;"
@@ -2083,6 +2149,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
       active && originalSbcSetCodecConfig.load(), active && originalSbcEncoderInit.load(),
       active && (originalUpdateConfig.load() || originalHalConfig.load()), int(effectiveSbcXqMode()), sbcXqOffload.load(),
+      sbcXqOffloadGateReady(), scan.isCodecOffloadingEnabledCount, sbcXqOffloadGateHits.load(),
       sbcXqHits.load(), sbcXqHalHits.load(), sbcXqSwHits.load(), sbcXqRejHits.load(),
       sbcXqAutoFallback.load(), sbcXqPeerDual.load(), sbcXqPeerMaxBp.load(), sbcXqTargetBp.load(),
       sbcXqHalBp.load(), sbcXqHalMtu.load(), sbcXqSwBp.load(), sbcXqKbps.load(), sbcXqReason.load(),

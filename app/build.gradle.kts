@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 72
-        versionName = "0.3.39"
+        versionCode = 81
+        versionName = "0.3.40"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -134,7 +134,7 @@ val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
         filePermissions { unix("0644") }
     }
     from(companionModule) {
-        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh", "apm.sh")
+        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh", "apm.sh", "audio.sh", "live_apply.sh")
         filePermissions { unix("0755") }
     }
     from(stripCompanionPatcher) {

@@ -4,6 +4,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class CompanionModuleInstallerTest {
     private val stage = CompanionStage(stagedVersionCode = 14, stagedBootCount = 42)
@@ -36,12 +40,91 @@ class CompanionModuleInstallerTest {
     }
 
     @Test fun successfulInstallCanWarnAboutMissingMetamodule() {
-        val output = "- Install\n! WARNING: No mount metamodule (e.g. Hybrid Mount) detected.\n- Done"
+        val output = "- Install\n! WARNING: No mount metamodule (e.g. Hybrid Mount) detected.\n- Done\nGCT_PERSISTED"
         val result = InstallResult(RootResult(true, output))
         assertTrue(result.success)
         assertTrue(result.noMetamoduleWarning)
         assertFalse(result.rootDenied)
         assertFalse(InstallResult(RootResult(true, "- Done")).noMetamoduleWarning)
+    }
+
+    @Test fun liveAndPersistentResultsAreIndependent() {
+        val both = InstallResult(RootResult(true, "GCT_PERSISTED\r\nGCT_LIVE_APPLIED\n"))
+        assertTrue(both.success && both.liveApplied)
+        assertFalse(both.liveOnlyRoot || both.persistenceFailed)
+        val temporary = InstallResult(RootResult(true, "GCT_LIVE_ONLY_ROOT\nGCT_LIVE_APPLIED"))
+        assertTrue(temporary.success && temporary.liveApplied && temporary.liveOnlyRoot)
+        val failedPersistence = InstallResult(RootResult(true, "GCT_INSTALL_FAILED\nGCT_LIVE_APPLIED"))
+        assertTrue(failedPersistence.success && failedPersistence.persistenceFailed)
+        val fallback = InstallResult(RootResult(true, "GCT_PERSISTED\nmount failed"))
+        assertTrue(fallback.success)
+        assertFalse(fallback.liveApplied)
+        assertFalse(InstallResult(RootResult(false, "GCT_LIVE_ONLY_ROOT")).success)
+        assertFalse(InstallResult(RootResult(false, "GCT_INSTALL_FAILED")).success)
+        assertFalse(InstallResult(RootResult(true, "missing GCT_LIVE_APPLIED")).success)
+        val rollback = InstallResult(RootResult(true, "GCT_PERSISTED\nGCT_QHS_BT_FAILED\nGCT_LIVE_APPLIED"))
+        assertTrue(rollback.btFailed && rollback.liveApplied)
+        assertFalse(rollback.qhsApplied)
+        val enabled = InstallResult(RootResult(true, "GCT_PERSISTED\nGCT_QHS_ACTIVE\nGCT_LIVE_APPLIED"))
+        assertTrue(enabled.qhsApplied)
+        assertFalse(both.qhsApplied)
+    }
+
+    @Test fun qhsRequiresAnExplicitSuccessfulOutcomeAndDetectsRollback() {
+        fun parse(output: String, status: Boolean = true) = QhsToggleResult.from(RootResult(status, output))
+        assertEquals(QhsToggleResult(true, liveApplied = true), parse("log\nGCT_LIVE_APPLIED"))
+        assertEquals(QhsToggleResult(true), parse("GCT_NEEDS_REBOOT"))
+        assertEquals(QhsToggleResult(false, btFailed = true), parse("GCT_QHS_BT_FAILED", false))
+        assertEquals(QhsToggleResult(false, incompatibleNvm = true), parse("GCT_QHS_INCOMPATIBLE", false))
+        assertEquals(QhsToggleResult(false, unresolvedNvm = true), parse("GCT_QHS_UNRESOLVED", false))
+        assertFalse(parse("GCT_LIVE_APPLIED\nGCT_QHS_BT_FAILED").success)
+        assertFalse(parse("GCT_NEEDS_REBOOT", false).success)
+        assertFalse(parse("GCT_LIVE_APPLIED_suffix").success)
+        assertFalse(parse("").success)
+        assertTrue(QhsToggleResult.from(RootResult(false, "Denied", true)).rootDenied)
+    }
+
+    @Test fun liveDirectoriesRejectLinksAndCheckRootOwnershipBeforeRepairingPermissions() {
+        val checks = $$"""
+            [ ! -L "$LIVE_DIR" ] && mkdir -p "$LIVE_DIR" &&
+                [ "$(stat -c '%u' "$LIVE_DIR")" = 0 ] && chmod 0700 "$LIVE_DIR" &&
+                [ ! -L "$LIVE_DIR/bin" ] && mkdir -p "$LIVE_DIR/bin" &&
+                [ "$(stat -c '%u' "$LIVE_DIR/bin")" = 0 ] && chmod 0700 "$LIVE_DIR/bin" || return 1
+        """.trimIndent().replace(Regex("\\s+"), " ")
+        for (action in listOf("apply", "qhs-on 'chip.b3f'", "qhs-off")) {
+            val command = CompanionModuleInstaller.bundleCommand(File("companion"), action)
+            val prepare = command.substringAfter("prepare_live() {").substringBefore("work=$(mktemp")
+            assertTrue(action, checks in prepare.replace(Regex("\\s+"), " "))
+            assertFalse(action, "%u:%a" in prepare)
+        }
+    }
+
+    @Test fun liveExtractionUsesOnlyKnownFilesAndRejectsAnIncompleteBundle() {
+        val root = Files.createTempDirectory("companion-test").toFile()
+        try {
+            val zip = root.resolve("module.zip")
+            val live = root.resolve("live")
+            val entries = listOf("bin/codec_patcher", "live_apply.sh", "qhs.sh", "apm.sh", "audio.sh", "module.prop")
+            fun writeBundle(names: List<String>) {
+                ZipOutputStream(zip.outputStream()).use { stream ->
+                    for (name in names) {
+                        stream.putNextEntry(ZipEntry(name))
+                        stream.write(name.toByteArray())
+                        stream.closeEntry()
+                    }
+                }
+            }
+            writeBundle(entries + listOf("../outside", "service.sh", "system/vendor/firmware/nvm"))
+            CompanionModuleInstaller.extractLiveFiles(zip, live)
+            for (name in entries) assertEquals(name, live.resolve(name).readText())
+            assertFalse(root.resolve("outside").exists())
+            assertFalse(live.resolve("service.sh").exists())
+            assertFalse(live.resolve("system").exists())
+            writeBundle(entries - "live_apply.sh")
+            assertTrue(runCatching { CompanionModuleInstaller.extractLiveFiles(zip, live) }.isFailure)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test fun rootDenialIsDistinctFromInstallerFailure() {

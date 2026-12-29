@@ -1921,6 +1921,86 @@ void checkSbcHalUpdate(Info hal, int oldRate, int fullRate, int limitedRate) {
     assert(std::strstr(events.data(), key));
 }
 
+void checkSbcOffloadGate() {
+  masterEnabled = examined = playbackScanned = standardExamined = true;
+  unlockAptxAdaptive = unlockAptxLl = offloadLdac = ready = false;
+  adaptive = {};
+  resetSbcXq(SbcXqMode::Off);
+  targets = {.supported = 0x1000, .sbcSetCodecConfig = 0x1100, .sbcOtaCodecConfigOff = 0x1a0,
+             .sbcIsSourceOff = 0x1dc, .sbcEncoderInit = 0x1200,
+             .isCodecOffloadingEnabled = {0x1300, 0x1400, 0x1500}, .isCodecOffloadingEnabledCount = 3};
+  static std::array<IsCodecOffloadingEnabledFn, 3> hooks{};
+  static std::array<int, 3> delegated{};
+  static const void *last{};
+  installHook = [](void *entry, void *hook, void **backup) {
+    const auto address = reinterpret_cast<Address>(entry);
+    if (address == targets.supported) *backup = reinterpret_cast<void *>(stockSupport);
+    else if (address == targets.sbcSetCodecConfig) {
+      assert(hook == reinterpret_cast<void *>(sbcSetCodecConfigHook));
+      *backup = reinterpret_cast<void *>(+[](void *, Info, bool, uint8_t *) -> uint8_t { return 0; });
+    } else if (address == targets.sbcEncoderInit) {
+      assert(hook == reinterpret_cast<void *>(sbcEncoderInitHook));
+      *backup = reinterpret_cast<void *>(+[](void *) {});
+    } else {
+      const auto slot = (address - 0x1300) / 0x100;
+      assert(slot < hooks.size() && !hooks[slot]);
+      hooks[slot] = reinterpret_cast<IsCodecOffloadingEnabledFn>(hook);
+      constexpr std::array originals{
+          +[](const void *p) { ++delegated[0]; last = p; return true; },
+          +[](const void *p) { ++delegated[1]; last = p; return false; },
+          +[](const void *p) { ++delegated[2]; last = p; return true; }};
+      *backup = reinterpret_cast<void *>(originals[slot]);
+    }
+    return 0;
+  };
+  // オフ起動でも全入口を登録する。一つだけ退避先が欠けた場合も準備完了にしない。
+  installTargets();
+  assert(sbcXqHooksReady() && sbcXqOffloadGateReady());
+  const auto saved = originalIsCodecOffloading[1].exchange(nullptr);
+  readStatus();
+  assert(status.find("sbc_xq_offload_gate_ready=0;sbc_xq_offload_gate_count=3;") != status.npos);
+  originalIsCodecOffloading[1] = saved;
+  ready = false;
+  assert(!sbcXqOffloadGateReady());
+  ready = true;
+  const int32_t sbc = 1, aacType = 2, ldac = 5;
+  const auto expectStock = [&](const void *config) {
+    const auto hits = sbcXqOffloadGateHits.load();
+    for (size_t i = 0; i < hooks.size(); ++i) {
+      const auto before = delegated[i];
+      assert(hooks[i](config) == (i != 1));
+      assert(delegated[i] == before + 1 && last == config);
+    }
+    assert(sbcXqOffloadGateHits == hits);
+  };
+  expectStock(&sbc);
+  const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq;
+  configure(nullptr, nullptr, int(SbcXqMode::Auto));
+  const auto before = delegated;
+  for (auto hook : hooks) assert(!hook(&sbc));
+  assert(delegated == before && sbcXqOffloadGateHits == 3);
+  expectStock(&aacType);
+  expectStock(&ldac);
+  expectStock(nullptr);
+  sbcXqAutoFallback = true;
+  expectStock(&sbc);
+  sbcXqAutoFallback = false;
+  masterEnabled = false;
+  expectStock(&sbc);
+  masterEnabled = true;
+  configure(nullptr, nullptr, int(SbcXqMode::Off));
+  expectStock(&sbc);
+  sbcXqOffloadGateHits = UINT64_MAX;
+  readStatus();
+  assert(status.find("sbc_xq_offload_gate_ready=1;sbc_xq_offload_gate_count=3;"
+                     "sbc_xq_offload_gate_hits=18446744073709551615;") < status.find(";rva_offload_rsp="));
+  assert(status.size() < 12288 && status.find(";aptx_ad_hal_features=") != status.npos);
+  for (auto &slot : originalIsCodecOffloading) slot = nullptr;
+  sbcXqOffloadGateHits = 0;
+  originalSbcSetCodecConfig = nullptr;
+  originalSbcEncoderInit = nullptr;
+}
+
 // 本体や Adaptive の登録とは独立に SBC 経路を有効にし、実際のバイト位置と委譲順を調べる。
 void checkSbcXqHooks() {
   masterEnabled = ready = examined = playbackScanned = true;
@@ -2209,6 +2289,70 @@ void checkSbcXqHooks() {
   for (auto key : {"SBC_XQ_CFG", "SBC_XQ_REJ"})
     assert(std::strstr(events.data(), key));
 }
+
+void checkGenericDisableCurrentCodec() {
+  ready = masterEnabled = true;
+  unlockAptxAdaptive = false;
+  genericTransientRetry.reset();
+  originalAvdtBld = [](uint8_t **p, const void *cfg) {
+    const auto size = 1 + static_cast<Info>(cfg)[0];
+    *(*p)++ = 7;
+    std::memcpy(*p, cfg, size);
+    *p += size;
+  };
+  originalAvdtRej = originalAvdtRsp = +[](void *, Info) {};
+  originalDisableCurrentCodec = [](void *, const void *, uint8_t *info, uint8_t *sep) {
+    info[0] = 0;
+    *sep = 0;
+    return false;
+  };
+  const auto send = [](Info info) {
+    uint8_t tx[avdtCodecSize + 1]{};
+    auto end = tx;
+    avdtMsgBldCfgHook(&end, info);
+  };
+  const auto disable = [](auto info, bool retry) {
+    const auto before = info;
+    uint8_t sep = 6;
+    assert(btaAvCoDisableCurrentCodecHook(nullptr, nullptr, info.data(), &sep) == retry);
+    if (retry) assert(info == before && sep == 6);
+    else assert(!info[0] && !sep);
+  };
+  const uint8_t transport[]{0x81, 1, 4, 6, 3}, unsupported[]{0x12, 7, 5, 6, 3};
+  const std::array<uint8_t, 7> sbc{6, 0, 0, 0x24, 0x15, 2, 53};
+
+  // SBC XQ のフォールバック時には直前の一時拒否を破棄し、次の AAC には影響させない。
+  originalSbcSetCodecConfig = [](void *, Info, bool, uint8_t *) -> uint8_t { return 0; };
+  originalSbcEncoderInit = [](void *) {};
+  resetSbcXq(SbcXqMode::Auto);
+  sbcXqNegotiatedBp = 53;
+  send(sbc.data());
+  avdtSetconfigRejHook(nullptr, transport);
+  send(sbc.data());
+  avdtSetconfigRejHook(nullptr, unsupported);
+  assert(sbcXqAutoFallback);
+  disable(sbc, false);
+
+  send(aac.data());
+  avdtSetconfigRejHook(nullptr, transport);
+  avdtSetconfigRspHook(nullptr, nullptr);
+  disable(aac, false);
+  for (unsigned attempt = 1; attempt <= 4; ++attempt) {
+    send(aac.data());
+    avdtSetconfigRejHook(nullptr, transport);
+    disable(aac, attempt <= 3);
+  }
+  assert(std::strstr(nativeEvents.read().data(), "AVDT_REJ_RETRY codec=AAC count=3 err=81/01 sig=3"));
+
+  avdtSetconfigRejHook(nullptr, transport);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
+      nullptr, nullptr, false, false, false, false, false, 0, false);
+  masterEnabled = true;
+  disable(aac, false);
+  send(aac.data());
+  avdtSetconfigRejHook(nullptr, transport);
+  disable(aac, true);
+}
 }
 
 // 実際のライブラリがない状態で、適用を試みた時点と保留中を区別する。
@@ -2387,6 +2531,8 @@ int main() {
   checkLeAudioContextOverride();
   checkLeAudioEncodingMetadata();
   checkBluetoothProperties();
+  checkSbcOffloadGate();
   checkSbcXqHooks();
+  checkGenericDisableCurrentCodec();
   checkLhdcv5Deferral();
 }

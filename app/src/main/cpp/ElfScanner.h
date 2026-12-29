@@ -44,6 +44,12 @@ struct Targets {
   Address sbcSetCodecConfig{};
   uint32_t sbcOtaCodecConfigOff{}, sbcIsSourceOff{};
   Address sbcEncoderInit{};
+  std::array<Address, 3> isCodecOffloadingEnabled{};
+  size_t isCodecOffloadingEnabledCount{};
+  bool isCodecOffloadingEnabledConflict{};
+  bool hasSbcOffloadGate() const {
+    return !isCodecOffloadingEnabledConflict && isCodecOffloadingEnabledCount > 0;
+  }
   bool hasSbcSetCodecConfig() const {
     return sbcSetCodecConfig && sbcOtaCodecConfigOff >= 0x100 && sbcOtaCodecConfigOff <= 0x400 &&
         sbcIsSourceOff > sbcOtaCodecConfigOff && sbcIsSourceOff <= 0x400;

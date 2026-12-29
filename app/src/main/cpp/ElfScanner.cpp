@@ -980,6 +980,18 @@ Targets resolve(const Image &image) {
       if (!data) continue;
       const auto label = constant(image, data);
       sbc.observe(segment, pc, label);
+      // AIDL、SEH AIDL、HIDL のログが参照する関数名を完全一致で照合する。
+      // 同じ入口での複数参照は一つとし、所属が不明な参照があれば部分的に採用しない。
+      if (label == "IsCodecOffloadingEnabled") {
+        auto &entries = result.isCodecOffloadingEnabled;
+        auto &count = result.isCodecOffloadingEnabledCount;
+        if (!start || pc - start >= 0x4000) {
+          result.isCodecOffloadingEnabledConflict = true;
+        } else if (std::find(entries.begin(), entries.end(), start) == entries.end()) {
+          if (count == entries.size()) result.isCodecOffloadingEnabledConflict = true;
+          else entries[count++] = start;
+        }
+      }
       if (label == aptxVoiceKey) voice.observe(image, segment, direct ? pc : addPc);
       if (label == leCodecExtKey) extension.observe(image, segment, direct ? pc : addPc);
       if (start) {
@@ -1129,6 +1141,16 @@ Targets resolve(const Image &image) {
     result.btaAvCoDisableCurrentCodec = disable;
   if (result.sbcSetCodecConfig == result.sbcEncoderInit) result.sbcSetCodecConfig = result.sbcEncoderInit = 0;
   if (!result.sbcSetCodecConfig) result.sbcOtaCodecConfigOff = result.sbcIsSourceOff = 0;
+  for (size_t i = 0; i < result.isCodecOffloadingEnabledCount; ++i) {
+    const auto entry = result.isCodecOffloadingEnabled[i];
+    if (!mediaTarget(entry) || entry == result.sbcSetCodecConfig || entry == result.sbcEncoderInit ||
+        entry == result.btaAvCoDisableCurrentCodec)
+      result.isCodecOffloadingEnabledConflict = true;
+  }
+  if (result.isCodecOffloadingEnabledConflict) {
+    result.isCodecOffloadingEnabled = {};
+    result.isCodecOffloadingEnabledCount = 0;
+  }
   return result;
 }
 
@@ -1745,6 +1767,8 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
     if (core.avdtSetconfigRsp) scan.matches[AvdtRsp] = {core.avdtSetconfigRsp};
   }
   const auto reserved = [&](Address target) {
+    for (auto entry : core.isCodecOffloadingEnabled)
+      if (entry == target) return true;
     for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
                    core.getDecoder, core.aacSinkCtor, core.avdtScbSndAbortReq, core.btaAvCoDisableCurrentCodec,
                    out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})

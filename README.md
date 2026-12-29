@@ -2,7 +2,7 @@
 
 **日本語** | [English](README.en.md) | [한국어](docs/README.ko.md) | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-TW.md) | [Русский](docs/README.ru.md) | [Português (BR)](docs/README.pt-BR.md) | [Bahasa Indonesia](docs/README.id.md) | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md)
 
-**最新版 `v0.3.39`**
+**最新版 `v0.3.40`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus / SBC XQ** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
@@ -12,19 +12,20 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 ## できること
 
 - **制限されている送信コーデックを解放**: `aptX HD` / `LHDC v5` / `Opus` を有効にし、純正の `SBC / AAC / aptX / LDAC / SSC` とあわせて利用可能にします。
+- **「オーディオ制御」タブ（アプリ内ライブ切替）**: 開発者向けオプションを行き来せずに、接続中の A2DP コーデック・サンプルレート・ビット深度・チャンネルモード・LDAC 音質・LHDC v5 ビットレート・SBC XQ・低遅延モード（LL / ULL）、および LE Audio の機器別オン／オフ・再生プロファイル／出力構成・ゲームモードをアプリ内でリアルタイムに確認・変更できます（OS 設定とも双方向同期）。
 - **LHDC v5 拡張（Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択）**:
   - Android 17 / One UI 9 環境の Samsung 内蔵 LHDC v5 エンコーダーで発生する再生不能・異常終了に対し、ARM64 命令パターン検証に基づく安全なランタイムパッチ（オーバーフロー検査・SEH コーデック設定・デュアルオーディオキュー補正）を自動適用します。
-  - 設定画面から **自動（Auto） / 500 kbps / 900 kbps / 1000 kbps** のビットレートを選択できます（接続先の制限により実効値が下回る場合があります）。
+  - 「オーディオ制御」タブから **自動（Auto） / 500 kbps / 900 kbps / 1000 kbps** のビットレートを選択できます（接続先の制限により実効値が下回る場合があります）。
 - **SBC XQ 拡張（Dual Channel・最大 EDR 3M 上限）**:
   - Dual Channel 対応機器向けに、標準 SBC（最大 328 kbps）を大幅に上回る **44.1 kHz 最大 618 kbps（bitpool 53）／48 kHz 最大 648 kbps（bitpool 51）** まで拡張します。
   - モードは **オフ / 自動（推奨：EDR 3M 上限内で最大 bitpool を選択）/ EDR 3M・上限優先（618 / 648 kbps）/ EDR 3M・安定優先（552 / 600 kbps、bitpool 47）/ EDR 2M・安定優先（453 / 492 kbps、bitpool 38）** から選択できます。
-  - **標準（AOSP ソフトウェア）と Samsung オフロードエンコーダーの切替**: Samsung の ADSP は SBC では Joint Stereo と Mono のみに対応するため、SBC XQ を有効にすると SBC だけが AOSP ソフトウェアエンコーダーに切り替わり、他のコーデックの ADSP オフロード設定は維持されます。Companion の Bluetooth Audio HAL パッチによる **Dual Channel（CH モード）・サンプルレート（44.1 / 48 kHz）の制限解放**にも対応しています。接続先が非対応・bitpool 不足・拒否した場合は標準 SBC へ自動フォールバックします。
+  - **動的オフロードゲートによる標準 SBC ⇔ SBC XQ ライブ切替**: Samsung の ADSP は SBC では Joint Stereo と Mono のみに対応するため、動的オフロードゲートにより **Bluetooth のオフ／オン（再起動）なしで** SBC のみを AOSP ソフトウェアエンコーダーと Samsung オフロードの間で即座に切り替え、モード変更やオン／オフ（標準 SBC ⇔ SBC XQ）がその場でライブ反映されます（他のコーデックの ADSP オフロード設定は維持され、ライブ切替に未対応の環境のみ同期バナーで案内）。Companion の Bluetooth Audio HAL パッチによる **Dual Channel（CH モード）・サンプルレート（44.1 / 48 kHz）の制限解放**にも対応しています。接続先が非対応・bitpool 不足・拒否した場合は標準 SBC へ自動フォールバックします。
 - **aptX Adaptive / aptX Lossless（実験的）に対応**: 内蔵モジュール（Companion）を導入すると、Snapdragon ADSP を使った **aptX Adaptive（44.1 / 48 / 96 kHz）** と **aptX Lossless（QHS・44.1 kHz）** に対応します。
 - **QHS / aptX Adaptive 安定化＆接続復旧**:
   - Samsung の A2DP 構成応答監視とリトライ制御により、aptX Adaptive の AVDTP ネゴシエーション失敗からの自動復旧や、QHS 有効状態の正確な同期を行います。
   - **マルチポイント接続・端末再起動後の初回接続・SBC XQ 切替時のスピーカーフォールバック復旧**: A2DP 出力登録に失敗して端末スピーカーへフォールバックする現象を検知し、自動で Bluetooth 出力へ復旧します。
-  - **Bluetooth プロセス再起動機能＆同期バナー**: 設定と Bluetooth 側の状態差（SBC エンコーダー経路変更や一部フック未反映など）を検知すると同期バナーを表示し、アプリ内から Bluetooth プロセス（`com.android.bluetooth`）をワンタップで再起動できます（root 権限使用）。
-- **ADSP ハードウェアオフロード拡張**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。
+  - **Bluetooth プロセス再起動機能＆同期バナー**: 設定と Bluetooth 側の状態差（一部フック未反映や動的切替非対応時の SBC エンコーダー経路変更など）を検知すると同期バナーを表示し、アプリ内から Bluetooth プロセス（`com.android.bluetooth`）をワンタップで再起動できます（root 権限使用）。
+- **ADSP ハードウェアオフロード拡張＆AVDTP 安定化**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。AVDTP `SETCONFIG` の一時的な競合拒否に対する汎用自動リトライにより、AAC オフロードやライブコーデック切替時の意図しないフォールバックも防止します。
 - **コーデック優先度・低遅延モードの調整**: 「高音質優先」「低遅延優先」「カスタム順序」の切り替えや、低遅延モード（LL / ULL・実験的）の設定ができます。
 - **サンプルレート（kHz）の高速切替**: `system_server` のイベント駆動フック（アイドル起床ゼロ）が A2DP 設定変更時の余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
 - **LE Audio の拡張（実験的）**: 他社製デュアルモードイヤホン（Bluetooth Classic ＋ LE Audio）に対する Samsung の LE Audio 制限を解除し、再ペアリングせずにワンタップで再検出・接続できます。
@@ -47,17 +48,17 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 | コーデック | 送信（イヤホン等へ） | 受信（他端末から） | ADSP オフロード | 必要なもの | 備考 |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | 専用 | Companion ＋ QHS オン（要再起動） | **44.1 kHz 専用**。5/6 GHz Wi-Fi（または Wi-Fi オフ）と対応イヤホンが必要 |
-| **aptX Adaptive** | ✅ | — | 専用 | Companion（要再起動） | 44.1 / 48 / 96 kHz（24-bit）。低遅延（LL/ULL）は 48 kHz 専用 |
+| **aptX Lossless** | ✅ | — | 専用 | Companion ＋ QHS オン（通常は再起動不要でライブ適用） | **44.1 kHz 専用**。5/6 GHz Wi-Fi（または Wi-Fi オフ）と対応イヤホンが必要 |
+| **aptX Adaptive** | ✅ | — | 専用 | Companion（通常は再起動不要でライブ適用） | 44.1 / 48 / 96 kHz（24-bit）。低遅延（LL/ULL）は 48 kHz 専用 |
 | **aptX HD** | ✅ | — | ✅ | アプリのみ | SW / HW オフロード両対応 |
 | **LHDC v5** | ✅ | — | — | アプリのみ | 内蔵エンコーダーを解放。Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択（Auto / 500 / 900 / 1000 kbps）対応 |
 | **Opus (A2DP)** | ✅ | ✅ | — | アプリのみ | 送受信どちらも対応 |
 | **LDAC** | ✅（純正） | — | ✅（任意） | アプリのみ（※） | ※全音質でのオフロードは Companion 導入を推奨（初期設定オフ） |
 | **AAC** | ✅（純正） | ✅ | ✅ | アプリのみ | iPhone / Mac からの高音質受信に対応 |
-| **SBC XQ** | ✅（オプトイン） | — | —（AOSP SW） | アプリのみ（切替時 BT 再起動） | Dual Channel 最大 618 / 648 kbps（44.1 / 48 kHz）。標準 SBC と切替可能 |
+| **SBC XQ** | ✅（オプトイン） | — | —（AOSP SW） | アプリのみ（ライブ切替対応） | Dual Channel 最大 618 / 648 kbps（44.1 / 48 kHz）。標準 SBC と切替可能 |
 | **aptX / SBC / SSC** | ✅（純正） | SBC のみ ✅ | ✅（純正） | アプリのみ | 純正コーデックもそのまま利用可能 |
 
-- 開発者向けオプションの「Bluetooth オーディオコーデック」一覧にも対応コーデックが表示され、再生中にサンプルレート（44.1 / 48 / 96 kHz）を切り替えられます。
+- アプリの「オーディオ制御」タブや開発者向けオプションの「Bluetooth オーディオコーデック」一覧から、再生中にコーデックやサンプルレート（44.1 / 48 / 96 kHz）をライブで切り替えられます。
 - aptX Adaptive / Lossless の詳しい仕様・制約・実機計測データは [aptX Adaptive / Lossless（QHS）仕様・制約まとめ](docs/APTX_ADAPTIVE_LOSSLESS_SPECS.md) にまとめています。
 
 **LE Audio / HFP**
@@ -97,12 +98,13 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 ## Companion を使う場合（任意）
 
-1. アプリの「設定」タブ → **aptX Adaptive（R2.1 / R2.2）** から **「内蔵モジュールを導入」** をタップし、root 権限を許可します。
-2. 画面上部のバナーから端末を **通常再起動** します（ソフトリブート不可）。
-   - 高速切替の APM パッチは対応端末で適用されます。診断レポートの `[Snapshot]` にある `apm_fast_switch` で適用状態を確認できます。
-3. aptX Adaptive を使う場合は、**「aptX Adaptive（R2.1 / R2.2）」** をオンにして Bluetooth を入れ直し、対応イヤホンを接続します。
-4. **aptX Lossless（QHS・実験的）** も使いたい場合は、同じ画面で **「aptX Lossless」** をオンにして再度 **通常再起動** してください。
-   - **システムパーティションや署名済みファームウェアは一切書き換えません**（メモリ上のオーバーレイのみで動作するため、temproot 環境でも安全です。オフにして再起動すれば純正に戻ります）。
+1. アプリの「設定」タブ → **aptX Adaptive（R2.1 / R2.2）** から内蔵モジュールの **「導入」** をタップし、root 権限を許可します。
+   - `mount --bind` と Audio HAL / `audioserver` / Bluetooth プロセスの自動再起動により、**通常は端末の再起動（フルリブート／ソフトリブート）0 回でその場でライブ適用されます**（ライブ適用できない環境のみ通常再起動を案内します。再起動後の永続適用にはメタモジュール方式の KernelSU 等で Hybrid Mount などのマウント用メタモジュールが必要です）。
+   - 高速切替の APM パッチも対応端末で適用されます。診断レポートの `[Snapshot]` にある `apm_fast_switch` で適用状態を確認できます。
+2. aptX Adaptive を使う場合は、**「aptX Adaptive（R2.1 / R2.2）」** をオンにして（案内が出た場合は Bluetooth を入れ直し）、対応イヤホンを接続します。
+3. **aptX Lossless（QHS・実験的）** も使いたい場合は、同じ画面で **「aptX Lossless」** をオンにして有効化します。
+   - QHS の BT NVM オーバーレイも **通常は端末の再起動なしでその場でライブ適用されます**（ライブ適用できない環境のみ通常再起動を案内します）。
+   - **システムパーティションや署名済みファームウェアは一切書き換えません**（メモリ上のオーバーレイのみで再起動なしでも動作するため、temproot 環境でも快適かつ安全です。オフにするか永続化なしで再起動すれば純正に戻ります）。
    - 音楽再生中に「診断」タブの **「ADSP ライブ計測（3秒）」** を押すと、QHS の動作状態・Bluetooth レベル・Lossless 到達状態をその場で確認できます。
 
 ---
@@ -111,7 +113,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 - **aptX Lossless / 96 kHz 高ビットレートには 5 GHz / 6 GHz Wi-Fi（または Wi-Fi オフ）を推奨**: 2.4 GHz Wi-Fi に接続中は共存制御により Bluetooth の上限レベルが下がり、Lossless にならず 96 kHz のビットレートも抑えられます。
 - **低遅延モード（LL / ULL）は 48 kHz 専用**: 44.1 kHz（Lossless）や 96 kHz では自動で高音質（HQ）モードになります。音切れが増える場合はオフにしてください。
-- **SBC XQ の切り替え**: SBC XQ をオン／オフした際は、同期バナーの案内に従って Bluetooth プロセスを再起動すると、SBC のエンコーダー経路（AOSP ソフトウェア ⇔ Samsung オフロード）が確実に切り替わります。
+- **SBC XQ の切り替え**: 動的オフロードゲート対応環境では、Bluetooth を再起動することなく SBC XQ のオン／オフ（標準 SBC ⇔ SBC XQ）および各モードがその場で即時反映されます（非対応環境のみ、同期バナーから Bluetooth プロセスの再起動を案内します）。
 - **受信側（A2DP Sink）の同時有効数**: 送信側で全 8 コーデックを有効にしている場合、受信側で同時に使えるのは **SBC ＋ もう 1 つ（既定は AAC）** です。AAC と Opus を両方受信したい場合は送信側の解放コーデックを 1 つオフにしてください。
 - **音が出ない・不調なとき**: 該当スイッチをオフにして Bluetooth プロセスを再起動するか、「診断」タブからクラッシュ保護状態を確認・リセットしてください。物理パーティションは触っていないため、モジュールを外して再起動すればいつでも純正状態に戻ります。
 
@@ -139,7 +141,7 @@ APK ビルド時に Android NDK で Companion モジュールを生成して内�
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `Lhdcv5RuntimePatchTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
+C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `Lhdcv5RuntimePatchTest` / `AvdtTransientRetryTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
 
 </details>
 

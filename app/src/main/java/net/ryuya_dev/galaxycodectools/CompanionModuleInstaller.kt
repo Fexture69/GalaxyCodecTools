@@ -5,9 +5,11 @@ import android.provider.Settings
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.zip.ZipFile
 import kotlin.concurrent.thread
 
 internal data class RootResult(val success: Boolean, val output: String, val rootDenied: Boolean = false)
@@ -33,24 +35,56 @@ internal data class BluetoothRestartResult(
     }
 }
 
+private fun String.hasMarker(marker: String) = lineSequence().any { it.trim() == marker }
+
 internal data class QhsToggleResult(
     val success: Boolean,
     val incompatibleNvm: Boolean = false,
     val unresolvedNvm: Boolean = false,
     val rootDenied: Boolean = false,
-)
+    val liveApplied: Boolean = false,
+    val btFailed: Boolean = false,
+) {
+    fun bootCountForChange(current: Int) = if (success && !liveApplied) current else Int.MIN_VALUE
+
+    companion object {
+        fun from(result: RootResult): QhsToggleResult {
+            val failed = result.output.hasMarker("GCT_QHS_BT_FAILED")
+            val live = result.output.hasMarker("GCT_LIVE_APPLIED")
+            val pending = result.output.hasMarker("GCT_NEEDS_REBOOT")
+            val success = result.success && !result.rootDenied && !failed && (live || pending)
+            return QhsToggleResult(
+                success, result.output.hasMarker("GCT_QHS_INCOMPATIBLE"), result.output.hasMarker("GCT_QHS_UNRESOLVED"),
+                result.rootDenied, liveApplied = success && live, btFailed = failed,
+            )
+        }
+    }
+}
 
 internal data class InstallResult(
     val success: Boolean,
     val output: String,
     val noMetamoduleWarning: Boolean,
     val rootDenied: Boolean,
+    val liveApplied: Boolean = false,
+    val liveOnlyRoot: Boolean = false,
 ) {
     constructor(result: RootResult) : this(
-        result.success, result.output,
+        result.success && !result.rootDenied &&
+            (result.output.hasMarker("GCT_LIVE_APPLIED") || result.output.hasMarker("GCT_PERSISTED")),
+        result.output,
         "マウント用メタモジュールが見つかりません" in result.output || "No mount metamodule" in result.output,
         result.rootDenied,
+        liveApplied = result.success && !result.rootDenied && result.output.hasMarker("GCT_LIVE_APPLIED"),
+        liveOnlyRoot = result.output.hasMarker("GCT_LIVE_ONLY_ROOT"),
     )
+
+    val persistenceFailed get() = liveApplied && output.hasMarker("GCT_INSTALL_FAILED")
+    val btFailed get() = output.hasMarker("GCT_QHS_BT_FAILED")
+    val qhsApplied get() = liveApplied && output.hasMarker("GCT_QHS_ACTIVE")
+
+    fun pendingModule(version: Int, boot: Int): CompanionStage? =
+        if (success && !liveApplied) CompanionStage(version, boot, noMetamoduleWarning) else null
 }
 
 internal data class CompanionStage(
@@ -78,9 +112,6 @@ internal data class CompanionStage(
 internal fun canStageQhs(props: Map<String, String>, stage: CompanionStage?) =
     maxOf(SnapdragonGuard.companionVersionCode(props), stage?.stagedVersionCode ?: 0) >=
         SnapdragonGuard.QHS_MIN_COMPANION_VERSION_CODE
-
-internal fun nextQhsBootCount(enabled: Boolean, currentlyActive: Boolean, currentBootCount: Int): Int =
-    if (enabled == currentlyActive) Int.MIN_VALUE else currentBootCount
 
 internal fun qhsPreference(saved: Boolean, pending: Boolean?, state: QhsNvmState): Boolean =
     pending ?: when (state) {
@@ -128,63 +159,62 @@ internal object CompanionModuleInstaller {
             SnapdragonGuard.extractBtNvmFileName(expectedNvmFile) != expectedNvmFile) {
             return QhsToggleResult(false, unresolvedNvm = true)
         }
-        val result = runRoot(qhsCommand(enabled, expectedNvmFile.orEmpty()), 30)
-        if (result.success) {
-            val currentlyActive = SnapdragonGuard.qhsNvmActive(SnapdragonGuard.properties())
-            preferences(context).edit().putBoolean(QHS_ENABLED, enabled)
-                .putInt(QHS_BOOT, nextQhsBootCount(enabled, currentlyActive, bootCount(context))).commit()
+        val command = if (enabled) "qhs-on '${expectedNvmFile.orEmpty()}'" else "qhs-off"
+        val result = QhsToggleResult.from(runBundled(context, command))
+        if (result.success || result.btFailed) {
+            preferences(context).edit().putBoolean(QHS_ENABLED, enabled && result.success)
+                .putInt(QHS_BOOT, result.bootCountForChange(bootCount(context))).commit()
         }
-        return QhsToggleResult(
-            result.success, "GCT_QHS_INCOMPATIBLE" in result.output,
-            "GCT_QHS_UNRESOLVED" in result.output, result.rootDenied,
-        )
-    }
-
-    // 対象名は検証済みのベース名だけを渡し、root 側でもライブ値を再取得して一致を確認する。
-    private fun qhsCommand(enabled: Boolean, expected: String): String {
-        val module = BuildConfig.COMPANION_MODULE_ID
-        if (!enabled) return $$"""
-            rm -f /data/adb/galaxy_codec_tools_qhs_enabled /data/adb/galaxy_codec_tools_qhs_boot_pending || exit 1
-            for base in /data/adb/modules /data/adb/modules_update; do
-                MODDIR="$base/$$module"
-                [ ! -L "$MODDIR" ] && [ ! -L "$MODDIR/system" ] && [ ! -L "$MODDIR/system/vendor" ] || exit 1
-                rm -rf "$MODDIR/system/vendor/firmware" || exit 1
-            done
-        """.trimIndent()
-        return $$"""
-            for base in /data/adb/modules_update /data/adb/modules; do
-                MODDIR="$base/$$module"
-                [ -f "$MODDIR/qhs.sh" ] || continue
-                [ -x "$MODDIR/bin/codec_patcher" ] || [ -x "$MODDIR/bin/patch_bt_nvm" ] || continue
-                . "$MODDIR/qhs.sh" || exit 1
-                qhs_enable '$$expected'
-                exit $?
-            done
-            echo "QHS 対応の追加モジュールが見つかりません" >&2
-            exit 1
-        """.trimIndent()
+        return result
     }
 
     fun installBundled(context: Context): InstallResult {
-        val zip = File(context.cacheDir, ASSET)
-        return try {
-            zip.parentFile?.mkdirs()
-            context.assets.open(ASSET).use { input -> zip.outputStream().use { input.copyTo(it) } }
-            val result = InstallResult(runRoot(installCommand(zip), 150))
-            if (result.success) {
-                // プロセス終了後も同じ起動中は再起動待ちと注意文を一緒に復元する。
-                preferences(context).edit()
-                    .putInt(VERSION, BuildConfig.COMPANION_VERSION_CODE)
-                    .putInt(BOOT, bootCount(context))
-                    .putBoolean(NO_METAMODULE, result.noMetamoduleWarning)
-                    .commit()
+        val result = InstallResult(runBundled(context, "apply"))
+        if (result.success) {
+            val stage = result.pendingModule(BuildConfig.COMPANION_VERSION_CODE, bootCount(context))
+            val editor = preferences(context).edit()
+            if (stage == null) {
+                editor.remove(VERSION).remove(BOOT).remove(NO_METAMODULE)
+            } else {
+                editor.putInt(VERSION, stage.stagedVersionCode)
+                    .putInt(BOOT, stage.stagedBootCount)
+                    .putBoolean(NO_METAMODULE, stage.noMetamoduleWarning)
             }
-            result
-        } catch (e: Exception) {
-            InstallResult(RootResult(false, e.toString()))
-        } finally {
-            zip.delete()
+            // 旧版で予約した有効化も今回反映できた場合だけ解消し、未反映の無効化は残す。
+            if (result.btFailed || result.qhsApplied) {
+                editor.putBoolean(QHS_ENABLED, result.qhsApplied && !result.btFailed).putInt(QHS_BOOT, Int.MIN_VALUE)
+            }
+            editor.commit()
         }
+        return result
+    }
+
+    private val liveFiles = listOf("bin/codec_patcher", "audio.sh", "apm.sh", "qhs.sh", "module.prop", "live_apply.sh")
+
+    // ZIP の名前から保存先を組み立てず、必要なファイルだけをアプリの専用領域に展開する。
+    internal fun extractLiveFiles(zip: File, directory: File) {
+        ZipFile(zip).use { archive ->
+            for (name in liveFiles) {
+                val entry = requireNotNull(archive.getEntry(name)) { "同梱ファイルがありません（$name）" }
+                val target = directory.resolve(name)
+                target.parentFile?.mkdirs()
+                archive.getInputStream(entry).use { input -> target.outputStream().use { input.copyTo(it) } }
+            }
+        }
+    }
+
+    private fun runBundled(context: Context, command: String): RootResult = try {
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "companion-").toFile()
+        try {
+            val zip = directory.resolve("companion.zip")
+            context.assets.open(ASSET).use { input -> zip.outputStream().use { input.copyTo(it) } }
+            extractLiveFiles(zip, directory)
+            runRoot(bundleCommand(directory, command), if (command == "apply") 180 else 60)
+        } finally {
+            directory.deleteRecursively()
+        }
+    } catch (e: Exception) {
+        RootResult(false, e.toString())
     }
 
     fun rebootDevice(): RootResult = runRoot("svc power reboot || reboot", 30)
@@ -202,44 +232,80 @@ internal object CompanionModuleInstaller {
         return BluetoothRestartResult.from(runRoot(command, timeoutSeconds = 15))
     }
 
-    private fun installCommand(zip: File): String {
-        val source = zip.absolutePath.replace("'", "'\\''")
-        return $$"""
-            TMP_ZIP=/data/local/tmp/gct_companion_install.zip
-            if [ -d "$TMP_ZIP" ] && [ ! -L "$TMP_ZIP" ]; then
-                echo "一時ファイルの保存先がディレクトリです（$TMP_ZIP）" >&2
-                exit 1
-            fi
-            rm -f "$TMP_ZIP"
-            old_mask=$(umask)
-            umask 077
-            set -C
-            {
-                trap 'rm -f "$TMP_ZIP"' EXIT
-                trap 'exit 1' HUP INT TERM
-                cat '$$source'
-            } > "$TMP_ZIP" || exit 1
-            set +C
-            umask "$old_mask"
-            chmod 0600 "$TMP_ZIP" || exit 1
-
+    // マネージャーの長いログは標準エラーに分け、標準出力の結果マーカーが欠けるのを防ぐ。
+    private val installCommand = $$"""
+        install_module() {
             if [ -x /data/adb/ksud ]; then
-                set -- /data/adb/ksud module install "$TMP_ZIP"
+                set -- /data/adb/ksud module install
             elif [ -x /data/adb/ksu/bin/ksud ]; then
-                set -- /data/adb/ksu/bin/ksud module install "$TMP_ZIP"
+                set -- /data/adb/ksu/bin/ksud module install
             elif [ -x /data/adb/apd ]; then
-                set -- /data/adb/apd module install "$TMP_ZIP"
+                set -- /data/adb/apd module install
             elif [ -x /data/adb/ap/bin/apd ]; then
-                set -- /data/adb/ap/bin/apd module install "$TMP_ZIP"
+                set -- /data/adb/ap/bin/apd module install
             elif command -v magisk >/dev/null 2>&1; then
-                set -- magisk --install-module "$TMP_ZIP"
+                set -- magisk --install-module
             elif [ -x /data/adb/magisk/magisk ]; then
-                set -- /data/adb/magisk/magisk --install-module "$TMP_ZIP"
+                set -- /data/adb/magisk/magisk --install-module
             else
-                echo "モジュールのインストーラーが見つかりません（KernelSU、APatch、Magisk）。" >&2
-                exit 1
+                echo GCT_LIVE_ONLY_ROOT
+                return 0
             fi
-            timeout -k 5 90 "$@"
+            install_dir=$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1
+            cat "$source/companion.zip" > "$install_dir/companion.zip" &&
+                (umask 022; timeout -k 5 90 "$@" "$install_dir/companion.zip" >&2) || return 1
+            echo GCT_PERSISTED
+            persisted=1
+        }
+        install_module || echo GCT_INSTALL_FAILED
+    """.trimIndent()
+
+    internal fun bundleCommand(directory: File, command: String): String {
+        val path = directory.absolutePath.replace("'", "'\\''")
+        val install = command == "apply"
+        return $$"""
+            umask 077
+            source='$$path'
+            LIVE_DIR=${GALAXY_CODEC_LIVE_DIR:-/data/adb/galaxy_codec_tools_live}
+            cleanup() {
+                [ -z "$work" ] || rm -rf "$work"
+                [ -z "$install_dir" ] || rm -rf "$install_dir"
+            }
+            work=
+            install_dir=
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+            prepare_live() {
+                if [ -z "$GALAXY_CODEC_LIVE_DIR" ] && ! mkdir -p "$LIVE_DIR" 2>/dev/null; then
+                    LIVE_DIR=/data/local/tmp/galaxy_codec_tools_live
+                fi
+                # リンクと別ユーザー所有のディレクトリを拒否し、root 所有なら権限を揃える。
+                [ ! -L "$LIVE_DIR" ] && mkdir -p "$LIVE_DIR" &&
+                    [ "$(stat -c '%u' "$LIVE_DIR")" = 0 ] && chmod 0700 "$LIVE_DIR" &&
+                    [ ! -L "$LIVE_DIR/bin" ] && mkdir -p "$LIVE_DIR/bin" &&
+                    [ "$(stat -c '%u' "$LIVE_DIR/bin")" = 0 ] && chmod 0700 "$LIVE_DIR/bin" || return 1
+                export GALAXY_CODEC_LIVE_DIR="$LIVE_DIR"
+                work=$(mktemp -d "$LIVE_DIR/.install.XXXXXX") || return 1
+                # 古い版や欠けたファイルがあっても、常に同じ ZIP の組み合わせに揃える。
+                for name in $${liveFiles.joinToString(" ")}; do
+                    file="$LIVE_DIR/$name"
+                    [ ! -L "$file" ] && [ ! -d "$file" ] &&
+                        cat "$source/$name" > "$work/file" || return 1
+                    case "$name" in
+                        module.prop) chmod 0644 "$work/file" || return 1 ;;
+                        *) chmod 0755 "$work/file" || return 1 ;;
+                    esac
+                    mv -f "$work/file" "$file" || return 1
+                done
+            }
+            ready=0
+            persisted=0
+            prepare_live && ready=1
+            $${if (install) installCommand else ""}
+            if [ "$ready" = 1 ] && sh "$LIVE_DIR/live_apply.sh" $$command; then
+                exit 0
+            fi
+            [ "$persisted" = 1 ]
         """.trimIndent()
     }
 
