@@ -217,18 +217,20 @@ inline LhdcL2capPatchResult applyLhdcL2capPipelinePatch(
   };
 
   const char *error = "changed";
+  bool rolledBack = true;
   if (swap(slotA, B::l2capOrigA, B::l2capPatchA)) {
     if (swap(slotB, B::l2capOrigB, B::l2capPatchB)) {
       flush();
       if (protect(reinterpret_cast<void *>(page), span, rx) == 0)
         return {true, "none"};
       error = "restore_rx";
-      swap(slotB, B::l2capPatchB, B::l2capOrigB);
+      if (!swap(slotB, B::l2capPatchB, B::l2capOrigB)) rolledBack = false;
     }
-    swap(slotA, B::l2capPatchA, B::l2capOrigA);
+    if (!swap(slotA, B::l2capPatchA, B::l2capOrigA)) rolledBack = false;
     flush();
   }
-  if (protect(reinterpret_cast<void *>(page), span, rx) != 0)
+  if (!rolledBack) error = "rollback_failed";
+  if (protect(reinterpret_cast<void *>(page), span, rx) != 0 && rolledBack)
     error = "restore_rx";
   return {false, error};
 }
@@ -278,15 +280,17 @@ inline LhdcL2capPatchResult applyLhdcReconfigPatch(
   };
 
   const char *error = "changed";
+  bool rolledBack = true;
   if (swap(slot, B::reconfigOrig, B::reconfigPatch)) {
     flush();
     if (protect(reinterpret_cast<void *>(page), static_cast<size_t>(pageSize), rx) == 0)
       return {true, "none"};
     error = "restore_rx";
-    swap(slot, B::reconfigPatch, B::reconfigOrig);
+    if (!swap(slot, B::reconfigPatch, B::reconfigOrig)) rolledBack = false;
     flush();
   }
-  if (protect(reinterpret_cast<void *>(page), static_cast<size_t>(pageSize), rx) != 0)
+  if (!rolledBack) error = "rollback_failed";
+  if (protect(reinterpret_cast<void *>(page), static_cast<size_t>(pageSize), rx) != 0 && rolledBack)
     error = "restore_rx";
   return {false, error};
 }
@@ -342,6 +346,10 @@ inline LhdcL2capPatchResult applyLhdcFreqShiftSaturatePatch(
     return {false, "protect_write"};
 
   const uint32_t origBr = B{image.baseAddress}.read<uint32_t>(B::freqShiftBranch);
+  if (origBr != B::freqShiftNop && origBr != B::freqShiftBranchOrig) {
+    (void)protect(reinterpret_cast<void *>(page), span, rx);
+    return {false, "changed"};
+  }
   struct Slot { Address off; uint32_t before; uint32_t after; };
   // Populate unreachable cave first (indices 0..4), then patch hot loop (indices 5..13).
   const Slot slots[] = {
@@ -387,13 +395,15 @@ inline LhdcL2capPatchResult applyLhdcFreqShiftSaturatePatch(
     error = "restore_rx";
   }
 
+  bool rolledBack = true;
   while (applied > 0) {
     --applied;
     auto *ptr = reinterpret_cast<uint32_t *>(image.baseAddress + slots[applied].off);
-    swap(ptr, slots[applied].after, slots[applied].before);
+    if (!swap(ptr, slots[applied].after, slots[applied].before)) rolledBack = false;
   }
   flushAll();
-  if (protect(reinterpret_cast<void *>(page), span, rx) != 0)
+  if (!rolledBack) error = "rollback_failed";
+  if (protect(reinterpret_cast<void *>(page), span, rx) != 0 && rolledBack)
     error = "restore_rx";
   return {false, error};
 }

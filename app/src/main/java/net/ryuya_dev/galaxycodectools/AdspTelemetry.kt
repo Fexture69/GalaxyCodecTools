@@ -225,15 +225,18 @@ internal object AdspTelemetryReader {
             chown 2000:2000 "$WORK" "$CFG" && chmod 0700 "$WORK" && chmod 0600 "$CFG" || exit 1
             timeout -k 2 $$durationSeconds /vendor/bin/diag_mdlog -f "$CFG" -o "$WORK" -s 10 -n 2 >/dev/null 2>&1 || true
 
-            find "$WORK" -maxdepth 3 -type f \( -name '*.qmdl' -o -name '*.qmdl2' \) 2>/dev/null | sort |
-            while IFS= read -r file; do
-                [ -f "$file" ] && [ ! -L "$file" ] || continue
-                if command -v strings >/dev/null 2>&1; then
-                    strings < "$file"
-                else
-                    tr '\000\015' '\012\012' < "$file"
-                fi
-            done | grep -Eo 'ADSP:[[:space:]]*\[AS\]:.*' |
+            su 2000 -c '
+                WORK="$1"
+                find "$WORK" -maxdepth 3 -type f \( -name "*.qmdl" -o -name "*.qmdl2" \) 2>/dev/null | sort |
+                while IFS= read -r file; do
+                    [ -f "$file" ] && [ ! -L "$file" ] || continue
+                    if command -v strings >/dev/null 2>&1; then
+                        strings < "$file"
+                    else
+                        tr "\000\015" "\012\012" < "$file"
+                    fi
+                done
+            ' -- "$WORK" | grep -Eo 'ADSP:[[:space:]]*\[AS\]:.*' |
                 grep -Ei 'aptx|IMCL|QHS|br_level|quality level received|ENCLEVEL|state12|SetBitRate|Level selected|Bitrate selected|mode value|Packet size|RSSI|Wi-fi 2\.4GHz' |
                 tail -n 250 | cut -b 1-1024
         """.trimIndent()

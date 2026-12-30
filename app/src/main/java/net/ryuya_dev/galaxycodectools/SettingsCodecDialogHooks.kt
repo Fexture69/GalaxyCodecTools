@@ -176,7 +176,8 @@ internal class SettingsCodecDialogHooks(
         val language = ui.resources.configuration.locales[0]?.toLanguageTag()
         val plan = SettingsCodecListPolicy.buildPlan(
             localCodecs = local + supported.filterNot { (id, _) ->
-                !aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL
+                (!aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL) ||
+                    (!adaptive && id == SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE)
             },
             selectableCodecIds = selectable,
             activeCodec = status?.codecConfig?.let { CodecCompat.option(it, adaptive, aptxLl) },

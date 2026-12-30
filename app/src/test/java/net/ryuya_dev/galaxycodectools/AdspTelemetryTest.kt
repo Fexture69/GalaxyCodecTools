@@ -178,7 +178,8 @@ class AdspTelemetryTest {
         assertEquals($$"""trap 'rm -rf "$WORK"' EXIT""", lines.single { "rm -rf" in it })
         assertTrue($$"""CFG="$WORK/diag.cfg"""" in lines)
         assertTrue($$"""chown 2000:2000 "$WORK" "$CFG" && chmod 0700 "$WORK" && chmod 0600 "$CFG" || exit 1""" in lines)
-        assertTrue($$"""find "$WORK" -maxdepth 3 -type f \( -name '*.qmdl' -o -name '*.qmdl2' \)""" in command)
+        assertTrue("su 2000 -c" in command)
+        assertTrue($$"""find "$WORK" -maxdepth 3 -type f \( -name "*.qmdl" -o -name "*.qmdl2" \)""" in command)
         assertTrue($$"""[ -f "$file" ] && [ ! -L "$file" ] || continue""" in command)
     }
 

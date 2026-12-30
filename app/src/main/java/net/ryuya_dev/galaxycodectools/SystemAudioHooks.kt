@@ -250,7 +250,11 @@ internal class A2dpRecovery(
         val address = device.address ?: return false
         if (!BluetoothAdapter.checkBluetoothAddress(address)) return false
         val key = "0x80:$address"
-        val codec = if (failedMethod == null) args.getOrNull(1) as? Int ?: 0 else args.last() as Int
+        val rawCodec = if (failedMethod == null) args.getOrNull(1) as? Int ?: 0 else args.last() as Int
+        val codec = if (failedMethod == null && rawCodec != 0 &&
+            rawCodec != A2dpRecoveryPolicy.OFFLOAD_CODEC_FORMAT &&
+            (rawCodec and 0xFF000000.toInt()) == 0
+        ) 0 else rawCodec
         val trigger = if (failedMethod == null) A2dpRecoveryPolicy.Trigger.CONFIG_CHANGE
             else A2dpRecoveryPolicy.Trigger.AVAILABILITY
         val lock = devicesLock.get(owner) ?: return false
@@ -315,6 +319,13 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
         val current = config.get(owner) ?: device?.let { a2dpReader?.read(owner, it) } ?: return null
         val codecType = getCodecType.invoke(current) as Int
         if (codecType != A2dpRecoveryPolicy.CODEC_TYPE_APTX_ADAPTIVE) return null
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            val extId = runCatching {
+                val ext = current.javaClass.getMethod("getExtendedCodecType").invoke(current)
+                ext?.javaClass?.getMethod("getCodecId")?.invoke(ext) as? Long
+            }.getOrNull()
+            if (extId != null && extId != SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE) return null
+        }
         return A2dpRecoveryPolicy.resolveInitialA2dpOffloadFormat(
             profile = A2dpRecoveryPolicy.A2DP_PROFILE, stockFormat = 0, codecType = codecType,
             offloadSupported = getBoolean.invoke(null, "ro.bluetooth.a2dp_offload.supported", false) as Boolean,
@@ -888,9 +899,12 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             runCatching {
                 val redirect = routes.scoClientRouteRedirector()
                 register("system.AudioDeviceBroker.setCommunicationRouteForClient", method) { chain ->
-                    if (retired || !settings.routingEnabled) return@register chain.proceed()
-                    // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
                     val args = chain.args
+                    if (retired || !settings.routingEnabled) {
+                        redirectedSco.update(args.firstOrNull(), null)
+                        return@register chain.proceed()
+                    }
+                    // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
                     val target = runCatching {
                         redirect(requireNotNull(chain.thisObject), true, args[1], args[2])
                     }.onFailure { hookWarning("system.voipClient", it) }.getOrNull()
@@ -905,10 +919,19 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             runCatching {
                 val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching
                 register("system.AudioDeviceBroker.onSetCommunicationDeviceForClient", method) { chain ->
-                    if (retired || !settings.routingEnabled) return@register chain.proceed()
-                    val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
+                    if (retired) return@register chain.proceed()
+                    val info = chain.args.firstOrNull()
+                    val cloned = runCatching { info?.let(stop) }
                         .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
-                    if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))
+                    if (cloned == null) return@register chain.proceed()
+                    try {
+                        chain.proceed(arrayOf(cloned))
+                    } finally {
+                        runCatching {
+                            val cb = info?.javaClass?.getDeclaredField("mCb")?.apply { isAccessible = true }?.get(info)
+                            redirectedSco.update(cb, null)
+                        }
+                    }
                 }
             }.onFailure { hookWarning("system.voipStop", it) }
         }

@@ -409,7 +409,7 @@ bool osiPropGetBoolHook(const char *key, bool defaultValue) {
 void leAudioContextOverrideHook(void *self, const uint16_t *contexts) {
   const auto orig = loadOriginal(originalLeAudioContextOverride);
   if (!orig) return;
-  if (!keepHighQualityInVoip.load() || !self || !contexts) return orig(self, contexts);
+  if (!masterEnabled.load() || !keepHighQualityInVoip.load() || !self || !contexts) return orig(self, contexts);
   // 純正の Override は端末側の録音入力 [0] を +0x0c、再生出力 [1] を +0x0a に格納する。
   const uint8_t inCall = *(static_cast<const uint8_t *>(self) + 0x0e);
   const LeAudioVoipContext current{contexts[0], contexts[1]};
@@ -425,7 +425,7 @@ void leAudioEncodingMetadataHook(void *self, const void *tracks) {
   if (!orig) return;
   // トラックの解析は純正に任せ、更新後の通話状態とエンコード用の値だけを参照する。
   orig(self, tracks);
-  if (!keepHighQualityInVoip.load(std::memory_order_relaxed) || !self) return;
+  if (!masterEnabled.load(std::memory_order_relaxed) || !keepHighQualityInVoip.load(std::memory_order_relaxed) || !self) return;
   auto *manager = static_cast<uint8_t *>(self);
   // 端末から見て +0x08 は入力側（sink）、+0x0a は再生出力側（source）。+0x0c の復号側は触らない。
   LeAudioVoipContext current{};
@@ -483,6 +483,8 @@ std::atomic<bool> lhdcv5Examined{}, lhdcv5HalOk{}, lhdcv5EnqOk{};
 std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfPatched{};
 std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5EnqError{"none"};
 std::mutex lhdcv5EnqMutex;
+// Serializes all mprotect(RWX->RX) code patches and native hook installs/removals.
+std::mutex codePatchMutex;
 bool lhdcv5EnqExamined{};
 
 std::atomic<LhdcAutoBinding::Send> originalLhdcSend{};
@@ -508,7 +510,7 @@ int lhdcInitEncoder(void *handle, uint32_t sampleRate, uint32_t bitsPerSample,
     if (rc == 0) lhdcSchedIntervalMs.store(intervalMs, std::memory_order_relaxed);
     return rc;
   }
-  if (rc == 0 && active && enabled() && unlockLhdcv5) {
+  if (rc == 0 && active) {
     if (targetInterval == 10u) data.write<uint8_t>(B::lhdcLowLatencyFlag, 1u);
     lhdcSchedIntervalMs.store(targetInterval, std::memory_order_relaxed);
     recordEvent("LHDCV5_PACE", "sr=%u bps=%u q=%u mtu=%u ms=%u->%u",
@@ -587,24 +589,50 @@ void lhdcSend(uint64_t nowUs, void *context) {
   send(nowUs, context);
 }
 
-void installE2sHook(const char *name, Address target, void *replacement, void **backup) noexcept {
+bool installE2sChecked(const char *name, Address target, void *replacement, void **backup) noexcept {
   const auto hook = installHook.load();
-  if (!hook || !target || !image.isCode(target)) return;
+  const auto unhook = removeHook.load();
+  if (!hook || !unhook || !target || !image.isCode(target)) return false;
+  void *entry = reinterpret_cast<void *>(target);
   void *orig{};
-  const int rc = hook(reinterpret_cast<void *>(target), replacement, &orig);
-  if (rc == 0 && orig) {
-    *backup = orig;
-  } else {
-    recordEvent("HOOK", "%s=rc:%d", name, rc);
+  int rc{};
+  {
+    std::lock_guard lock(codePatchMutex);
+    rc = hook(entry, replacement, &orig);
+    if (rc == 0 && (!orig || orig == entry)) {
+      unhook(entry);
+      rc = -2;
+    }
   }
+  if (rc == 0) {
+    *backup = orig;
+    return true;
+  }
+  recordEvent("HOOK", "%s=rc:%d", name, rc);
+  return false;
+}
+
+void removeE2sChecked(Address target) noexcept {
+  const auto unhook = removeHook.load();
+  if (!unhook || !target) return;
+  std::lock_guard lock(codePatchMutex);
+  unhook(reinterpret_cast<void *>(target));
 }
 
 void attemptLhdcv5E2sEarlyPatches() noexcept {
   if (!e2sProfile || !lhdcv5OvfPatched.load() || !matchesE2sStack(image, targets)) return;
   if (lhdcE2sEarlyExamined.exchange(true)) return;
-  const auto reconfigRes = applyLhdcReconfigPatch(image);
+  LhdcL2capPatchResult reconfigRes{}, satRes{false, "stream_active"};
+  {
+    std::lock_guard lock(codePatchMutex);
+    reconfigRes = applyLhdcReconfigPatch(image);
+    // Only patch lhdc_enc_freq_shift before any LHDCv5 encoder stream is initialized (ARM64 CMODX).
+    const LhdcSchedulerBinding data{image.baseAddress};
+    if (data.read<uint8_t>(LhdcSchedulerBinding::lhdcInitialized) == 0u) {
+      satRes = applyLhdcFreqShiftSaturatePatch(image);
+    }
+  }
   lhdcReconfigPatched = reconfigRes.ok;
-  const auto satRes = applyLhdcFreqShiftSaturatePatch(image);
   lhdcFreqSatPatched = satRes.ok;
   recordEvent("LHDCV5_E2S_EARLY", "reconfig=%d sat=%d err=%s/%s",
               reconfigRes.ok, satRes.ok, reconfigRes.error, satRes.error);
@@ -615,26 +643,38 @@ void attemptLhdcv5E2sStreamHooks() noexcept {
   if (lhdcE2sStreamExamined.exchange(true)) return;
   if (lhdcAutoLayoutMatches(image)) {
     void *orig{};
-    installE2sHook("lhdcSend", image.baseAddress + LhdcAutoBinding::send,
-                   reinterpret_cast<void *>(lhdcSend), &orig);
-    if (orig) originalLhdcSend.store(reinterpret_cast<LhdcAutoBinding::Send>(orig));
+    if (installE2sChecked("lhdcSend", image.baseAddress + LhdcAutoBinding::send,
+                          reinterpret_cast<void *>(lhdcSend), &orig)) {
+      originalLhdcSend.store(reinterpret_cast<LhdcAutoBinding::Send>(orig));
+    }
     recordEvent("LHDCV5_AUTO", "installed=%d", originalLhdcSend.load() != nullptr);
   }
   if (lhdcSchedulerLayoutMatches(image)) {
     void *origInit{};
-    installE2sHook("lhdcInit", image.baseAddress + LhdcSchedulerBinding::initEncoder,
-                   reinterpret_cast<void *>(lhdcInitEncoder), &origInit);
-    if (origInit) originalLhdcInitEncoder.store(reinterpret_cast<LhdcSchedulerBinding::InitEncoder>(origInit));
     void *origEnq{};
-    installE2sHook("lhdcEnqueue", image.baseAddress + LhdcSchedulerBinding::enqueueCallback,
-                   reinterpret_cast<void *>(lhdcEnqueueCallback), &origEnq);
-    if (origEnq) originalLhdcEnqueue.store(reinterpret_cast<LhdcSchedulerBinding::EnqueueCallback>(origEnq));
-    const auto l2cRes = applyLhdcL2capPipelinePatch(image);
-    lhdcL2capPatched = l2cRes.ok;
-    recordEvent("LHDCV5_SCHED", "init=%d enq=%d l2c=%d reconfig=%d sat=%d err=%s",
-                originalLhdcInitEncoder.load() != nullptr,
-                originalLhdcEnqueue.load() != nullptr,
-                l2cRes.ok, lhdcReconfigPatched.load(), lhdcFreqSatPatched.load(), l2cRes.error);
+    const Address initAddr = image.baseAddress + LhdcSchedulerBinding::initEncoder;
+    const Address enqAddr = image.baseAddress + LhdcSchedulerBinding::enqueueCallback;
+    const bool initOk = installE2sChecked("lhdcInit", initAddr,
+                                          reinterpret_cast<void *>(lhdcInitEncoder), &origInit);
+    const bool enqOk = initOk && installE2sChecked("lhdcEnqueue", enqAddr,
+                                                   reinterpret_cast<void *>(lhdcEnqueueCallback), &origEnq);
+    if (initOk && !enqOk) {
+      removeE2sChecked(initAddr);
+    } else if (initOk && enqOk) {
+      originalLhdcInitEncoder.store(reinterpret_cast<LhdcSchedulerBinding::InitEncoder>(origInit));
+      originalLhdcEnqueue.store(reinterpret_cast<LhdcSchedulerBinding::EnqueueCallback>(origEnq));
+      LhdcL2capPatchResult l2cRes{};
+      {
+        std::lock_guard lock(codePatchMutex);
+        l2cRes = applyLhdcL2capPipelinePatch(image);
+      }
+      lhdcL2capPatched = l2cRes.ok;
+      recordEvent("LHDCV5_SCHED", "init=1 enq=1 l2c=%d reconfig=%d sat=%d err=%s",
+                  l2cRes.ok, lhdcReconfigPatched.load(), lhdcFreqSatPatched.load(), l2cRes.error);
+      return;
+    }
+    recordEvent("LHDCV5_SCHED", "init=%d enq=%d l2c=0 reconfig=%d sat=%d err=hook_rollback",
+                initOk, enqOk, lhdcReconfigPatched.load(), lhdcFreqSatPatched.load());
   }
 }
 
@@ -645,7 +685,11 @@ void attemptLhdcv5EnqueuePatch() {
   if (lhdcv5EnqExamined) return;
   lhdcv5EnqExamined = true;
   const auto plan = findLhdcv5EnqueueDualAudioPatch(image);
-  const auto error = applyLhdcv5EnqueueDualAudioPatch(image, plan);
+  const char *error{};
+  {
+    std::lock_guard patchLock(codePatchMutex);
+    error = applyLhdcv5EnqueueDualAudioPatch(image, plan);
+  }
   lhdcv5EnqError = error ? error : "none";
   lhdcv5EnqOk = !error;
   recordEvent("LHDCV5_ENQ", "ok=%d err=%s", !error, lhdcv5EnqError.load());
@@ -655,7 +699,11 @@ void attemptLhdcv5EnqueuePatch() {
 void attemptLhdcv5RuntimePatches() {
   if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate || lhdcv5Examined.exchange(true)) return;
   const auto checks = findLhdcv5OverflowChecks(image);
-  const auto ovfError = applyLhdcv5OverflowPatch(image, checks);
+  const char *ovfError{};
+  {
+    std::lock_guard patchLock(codePatchMutex);
+    ovfError = applyLhdcv5OverflowPatch(image, checks);
+  }
   lhdcv5OvfFound = checks.count;
   lhdcv5OvfPatched = ovfError ? 0 : checks.count;
   lhdcv5OvfError = ovfError ? ovfError : "none";
@@ -663,17 +711,27 @@ void attemptLhdcv5RuntimePatches() {
               lhdcv5OvfError.load());
   if (!ovfError) attemptLhdcv5E2sEarlyPatches();
   const auto hal = findLhdcv5SehSetupCodecPatch(image);
-  const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
+  const char *halError{};
+  {
+    std::lock_guard patchLock(codePatchMutex);
+    halError = applyLhdcv5SehSetupCodecPatch(image, hal);
+  }
   lhdcv5HalError = halError ? halError : "none";
   lhdcv5HalOk = !halError;
   recordEvent("LHDCV5_HAL", "ok=%d reg=%u err=%s", !halError, hal.fileReg, lhdcv5HalError.load());
   // 通常は LHDC v5 の設定交渉まで Dual Audio の分岐を残す。
   if (originalAvdtBld.load() || originalAvdtPrs.load()) {
-    std::lock_guard lock(lhdcv5EnqMutex);
-    if (!lhdcv5EnqExamined) {
-      lhdcv5EnqError = "deferred";
-      recordEvent("LHDCV5_ENQ", "deferred");
+    bool runStreamHooks = false;
+    {
+      std::lock_guard lock(lhdcv5EnqMutex);
+      if (!lhdcv5EnqExamined) {
+        lhdcv5EnqError = "deferred";
+        recordEvent("LHDCV5_ENQ", "deferred");
+      } else if (lhdcv5EnqOk.load()) {
+        runStreamHooks = true;
+      }
     }
+    if (runStreamHooks) attemptLhdcv5E2sStreamHooks();
   } else {
     attemptLhdcv5EnqueuePatch();
   }
@@ -1343,7 +1401,8 @@ bool a2dpCodecToHalConfigHook(Info config, uint8_t *hal) {
     int type;
     std::memcpy(&type, config + 0x20, sizeof(type));
     if (type == 5) {
-      if (!buildAptxAdaptiveHalConfig(config, hal, reinterpret_cast<Alloc>(adaptive.aptxAlloc)))
+      if (!buildAptxAdaptiveHalConfig(config, hal, reinterpret_cast<Alloc>(adaptive.aptxAlloc),
+                                      adaptiveR22Enabled()))
         return false;
       ++aptxAdHalHits;
       int sampleRateHz;
@@ -1455,6 +1514,10 @@ void *createCodec(int index, int priority) noexcept {
       ++hdHits;
     }
     if (inlined && index == 5 && !useAdaptive) return nullptr;
+    if (sourceLoopPatched.load() && !useLl) {
+      const int origLimit = int((targets.inlineSourceLoopOriginal >> 10) & 0xfff);
+      if (index >= origLimit && index < 11) return nullptr;
+    }
     if (useAdaptive || useLl) {
       if (inlined) ++(useLl ? aptxLlHits : aptxAdHits);
 #ifdef __ANDROID__
@@ -1567,7 +1630,10 @@ struct Transaction {
     if (count == std::size(installed)) return false;
     void *backup = nullptr;
     auto entry = reinterpret_cast<void *>(address);
-    rc = backend.install(entry, reinterpret_cast<void *>(replacement), &backup);
+    {
+      std::lock_guard lock(codePatchMutex);
+      rc = backend.install(entry, reinterpret_cast<void *>(replacement), &backup);
+    }
     if (rc != 0) return false;
     installed[count++] = entry;
     if (!backup || backup == entry) {
@@ -1575,6 +1641,7 @@ struct Transaction {
       return false;
     }
     original.store(reinterpret_cast<G>(backup));
+    shared[count - 1] = {&original, [](void *slot) { static_cast<std::atomic<G> *>(slot)->store(nullptr); }};
     return true;
   }
 
@@ -1611,7 +1678,12 @@ struct Transaction {
     while (count) {
       auto entry = installed[--count];
       try {
-        if (backend.remove(entry) == 0 && shared[count].clear)
+        int unhookRc{};
+        {
+          std::lock_guard lock(codePatchMutex);
+          unhookRc = backend.remove(entry);
+        }
+        if (unhookRc == 0 && shared[count].clear)
           shared[count].clear(shared[count].slot);
       } catch (...) {
       }
@@ -1700,6 +1772,7 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
 
 using Protect = int (*)(void *, size_t, int);
 bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  std::lock_guard lock(codePatchMutex);
   if (sourceLoopPatched) return true;
   sourceLoopPatchError = "invalid_target";
   const auto pc = t.inlineSourceLoopPatch;
@@ -1820,6 +1893,7 @@ void attemptPlaybackHooks() noexcept {
 
 // 二つの分岐を同じ保護範囲で処理し、途中で失敗した場合は両方とも元に戻す。
 bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  std::lock_guard lock(codePatchMutex);
   inlinePatchError = "invalid_target";
   const auto hd = t.inlineAptxHdPatch, lc3 = t.inlineLc3Patch;
   const auto first = std::min(hd, lc3), last = std::max(hd, lc3);
@@ -2012,7 +2086,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadLdac = ldac;
   masterEnabled = master;
   refreshAvdtAbortTarget();
-  if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined)))
+  if (master && (!examined || (ldac && !ldacExamined) ||
+                 (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined) ||
+                 (unlockAptxAdaptive && !adaptiveExamined) ||
+                 (unlockAptxLl && !aptxLlExamined) ||
+                 (sbcXqMode != SbcXqMode::Off && !sbcXqHooksReady()) ||
+                 (!standardExamined && adaptiveDiagSnapshot().llRequested)))
     requestInstall();
 }
 

@@ -196,9 +196,14 @@ bool setPeer(void *self, const uint8_t *info) {
   static_assert(sizeof(std::recursive_mutex) == 0x28);
   std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
 #endif
+  auto savePeer = [](uint8_t *destination, const uint8_t *src) {
+    const auto len = std::min<size_t>(size_t(src[0]) + 1, avdtCodecSize);
+    std::memmove(destination, src, len);
+    std::memset(destination + len, 0, avdtCodecSize - len);
+  };
   std::lock_guard lock(diagMutex);
   setFormat(obj, layout.selectableOff, rateFlags(effectivePeerRates(peer.rates, diag)));
-  std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
+  savePeer(obj + layout.peerCapsOff, info);
   ++diag.setPeerOk;
   recordEvent("AD_PEER", "rates=%x modes=%x ext=%u features=%08x", unsigned(peer.rates),
               unsigned(peer.modes), unsigned(diag.peerCapExtVer), diag.peerSupFeatures);
@@ -254,7 +259,12 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   // 相手から指定された単一レートで選択可能なレート一覧を狭めない。
   if (isCapability || !read<int>(obj, layout.selectableOff + 8))
     setFormat(obj, layout.selectableOff, available);
-  std::memmove(obj + (isCapability ? layout.peerCapsOff : layout.peerConfigOff), info, avdtCodecSize);
+  {
+    const auto len = std::min<size_t>(size_t(info[0]) + 1, avdtCodecSize);
+    auto *dest = obj + (isCapability ? layout.peerCapsOff : layout.peerConfigOff);
+    std::memmove(dest, info, len);
+    std::memset(dest + len, 0, avdtCodecSize - len);
+  }
   auto selected = buildAptxAdaptiveOta(peer);
   write(obj, layout.localOtaOff, selected);
   std::memcpy(result, selected.data(), selected.size());
@@ -273,17 +283,17 @@ void debugDump(void *, int) {}
 
 template<bool returnsStatus>
 const uintptr_t *adaptiveMethods(uintptr_t vtable) {
-  // 同じ ABI のインスタンス間でのみ仮想関数表を共有し、初期化後は書き換えない。
+  // Itanium C++ ABI: reserve vptr[-2] (offset-to-top) and vptr[-1] (type_info*).
   static const auto methods = [vtable] {
-    std::array<uintptr_t, 16> table{};
-    std::memcpy(table.data(), reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
-    table[layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
-    table[layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
-    table[layout.initSlot] = reinterpret_cast<uintptr_t>(init);
-    table[layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
+    std::array<uintptr_t, 18> table{};
+    std::memcpy(table.data() + 2, reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
+    table[2 + layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
+    table[2 + layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
+    table[2 + layout.initSlot] = reinterpret_cast<uintptr_t>(init);
+    table[2 + layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
     return table;
   }();
-  return methods.data();
+  return methods.data() + 2;
 }
 
 // オフロード開始前の問い合わせ専用。音声データの生成は ADSP に任せる。
@@ -533,7 +543,7 @@ bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, u
     diag.peerSupFeatures = ext.peerSupFeatures;
     diag.peerR22Cap = diag.peerHasExt && diag.peerCapExtVer == 1 && (diag.peerSupFeatures & 0x80u) != 0;
   }
-  if ((sigId == 3 || sigId == 7) && info[0] == avdtAdaptiveCodecLen) {
+  if (isAvdtConfigSignal(sigId) && info[0] == avdtAdaptiveCodecLen) {
     std::copy_n(info, selectedWire.size(), selectedWire.begin());
     selectedValid = selectedFromPeer = true;
     selectedAtMs = now;
@@ -678,11 +688,12 @@ bool aptxAdaptiveCodecTypeEquals(const uint8_t *a, const uint8_t *b) {
 }
 
 bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b) {
-  // 呼び出し側で両方の IE を検証済み。再構成の判定には遅延情報を含めない。
+  if (!isAptxAdaptiveCodecInfo(a) || !isAptxAdaptiveCodecInfo(b)) return false;
   return a[9] == b[9] && a[10] == b[10];
 }
 
 int adaptiveSampleRate(const uint8_t *info) {
+  if (!isAptxAdaptiveCodecInfo(info)) return -1;
   for (auto rate : rates)
     if (info[9] & rate.mask) return rate.hz;
   return -1;
@@ -718,7 +729,8 @@ void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t con
   return obj;
 }
 
-bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate) {
+bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate,
+                                bool r22Enabled) {
   const auto fail = [](const char *reason, int tag = 0) {
     std::lock_guard lock(diagMutex);
     ++diag.halCfgFail;
@@ -745,9 +757,9 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   uint32_t halFeatures = 0;
   if (!useLegacyExtension(state)) {
     sinkCaps[0] = 1;
-    halFeatures = state.negotiatedFeatures ? state.negotiatedFeatures : mergedFeatures(state, true);
+    halFeatures = state.negotiatedFeatures ? state.negotiatedFeatures : mergedFeatures(state, r22Enabled);
     // HAL の再構成が先行した場合も、前のレートの Lossless 設定を渡さない。
-    if (rate.hz != 44100 || limitToR21(state)) halFeatures &= ~0x10u;
+    if (rate.hz != 44100 || !r22Enabled || limitToR21(state)) halFeatures &= ~0x10u;
     write(sinkCaps.data(), 1, halFeatures);
     write(sinkCaps.data(), 5, setupPreference);
     sinkCaps[9] = 0x00;

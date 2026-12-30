@@ -663,17 +663,25 @@ internal class A2dpHooks(
         settings = next
         if (!latencyChanged && !bitrateChanged) return
         if (latencyChanged) latencyOverrideLogged.set(false)
-        val service = if (bitrateChanged && A2dpTarget.STATUS in bindings) a2dpService() else serviceRef.get()
-        if (service == null) return
-        runCatching {
-            val device = activeDevice(service).getOrThrow() ?: return
-            if (next.lhdcv5Supported) applyCurrentLhdc(service, device, latencyChanged)
-            if (!latencyChanged) return
-            val method = allowLatency ?: return
-            val adapter = requireNotNull(resolver.getAdapterService(service))
-            check(method.invoke(adapter, next.lowLatencyEnabled, device) == true)
-        }.onFailure {
-            context.diagnostic(if (latencyChanged) "low_latency_audio" else "lhdc_bitrate", it.diagnosticSummary(), "W")
+        // Dispatch hooked A2dpService/AdapterService calls outside synchronized(this) to avoid
+        // AB-BA deadlock with HotReloadGate.tryRetire() during hot reload.
+        handler.post {
+            if (retired) return@post
+            val service = if (latencyChanged || (bitrateChanged && A2dpTarget.STATUS in bindings)) {
+                a2dpService()
+            } else {
+                serviceRef.get()
+            } ?: return@post
+            runCatching {
+                val device = activeDevice(service).getOrThrow() ?: return@post
+                if (next.lhdcv5Supported) applyCurrentLhdc(service, device, latencyChanged)
+                if (!latencyChanged) return@post
+                val method = allowLatency ?: return@post
+                val adapter = requireNotNull(resolver.getAdapterService(service))
+                check(method.invoke(adapter, next.lowLatencyEnabled, device) == true)
+            }.onFailure {
+                context.diagnostic(if (latencyChanged) "low_latency_audio" else "lhdc_bitrate", it.diagnosticSummary(), "W")
+            }
         }
     }
 
@@ -1321,7 +1329,10 @@ internal class A2dpHooks(
             val service = a2dpService() ?: return@Runnable
             if (service.profileCall("getConnectionState", device) != BluetoothProfile.STATE_CONNECTED)
                 return@Runnable
-            if (wantBitrate && currentSettings.unlockLhdcv5 && currentSettings.lhdcBitrate == expectedBitrate) {
+            val applyBitrate = wantBitrate && currentSettings.unlockLhdcv5 &&
+                currentSettings.lhdcBitrate == expectedBitrate
+            val applyLatency = wantLatency && currentSettings.lowLatencyEnabled
+            if (applyBitrate || applyLatency) {
                 applyCurrentLhdc(service, device, false)
             }
         }
@@ -1562,7 +1573,7 @@ internal class A2dpHooks(
             }.onFailure { context.hookError(id, it) }.getOrNull()
             val result = chain.proceed()
             // updateBtDevToAudio がオフロード状態を更新した後に一度だけ報告する。
-            if (!retired && settings.masterEnabled && raw != null && generation == reports.current) runCatching {
+            if (!retired && settings.masterEnabled && raw != null) runCatching {
                 val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@runCatching
                 val native = nativeStatus()
                 val counters = adaptiveCounters(native)
@@ -1570,13 +1581,15 @@ internal class A2dpHooks(
                 val device = event.profileField("device") as? BluetoothDevice ?: active.getOrNull()
                 val current = codecStatus.codecConfig?.let(::describe)
                 if (settings.unlockAptxAdaptive) retryIfRejected(device, current?.index, counters)
-                val selectable = codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe)
-                val normalized = value.getInt(event)
-                reportAsync(generation) {
-                    val profilesChanged = updateProfiles(generation, service, helper, device, active, counters?.compatLevel)
-                    if (retired || generation != reports.current) return@reportAsync
-                    val change = codecStatusChanges.changed(current, selectable, raw, normalized, native)
-                    if (change != null || profilesChanged) publish(change, generation)
+                if (generation == reports.current) {
+                    val selectable = codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe)
+                    val normalized = value.getInt(event)
+                    reportAsync(generation) {
+                        val profilesChanged = updateProfiles(generation, service, helper, device, active, counters?.compatLevel)
+                        if (retired || generation != reports.current) return@reportAsync
+                        val change = codecStatusChanges.changed(current, selectable, raw, normalized, native)
+                        if (change != null || profilesChanged) publish(change, generation)
+                    }
                 }
                 if (service != null && device != null) codecStatus.codecConfig?.let {
                     applyLhdcBitrate(service, device, it, false, lhdcSelectableSampleRates(codecStatus))

@@ -110,7 +110,8 @@ const AdaptiveInfo &aptxAdaptiveSourceCaps();
 bool aptxAdaptiveCodecTypeEquals(const uint8_t *a, const uint8_t *b);
 bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b);
 int adaptiveSampleRate(const uint8_t *info);
-bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate);
+bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate,
+                                bool r22Enabled = true);
 // setCodecConfig の戻り値は Android 14 では bool、Android 15 以降では tA2DP_STATUS。
 void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t constructor,
                          uintptr_t vtable, bool setConfigReturnsStatus, const AdaptiveLayout &layout);

@@ -142,7 +142,7 @@ void checkHalAdjustment() {
 }
 
 void checkRejections() {
-  for (int sig : {3, 9}) {
+  for (int sig : {3, 5}) {
     // EarFun Air Pro 4 が Media Transport の競合時に返した拒否。
     assert(!shouldSbcXqFallbackOnAvdtRej(0x81, 0x01, sig));
     assert(!shouldSbcXqFallbackOnAvdtRej(0x13, 0x01, sig));
@@ -151,9 +151,10 @@ void checkRejections() {
     for (int err = 0xc1; err <= 0xce; ++err) {
       for (int param : {0x00, 0x01, 0x07}) assert(shouldSbcXqFallbackOnAvdtRej(err, param, sig));
     }
+    for (int err : {0xdd, 0xe2, 0xe3}) assert(shouldSbcXqFallbackOnAvdtRej(err, 0x00, sig));
     for (int err : {0x29, 0xc0, 0xcf}) assert(!shouldSbcXqFallbackOnAvdtRej(err, 0x00, sig));
   }
-  for (int sig : {6, 7}) {
+  for (int sig : {6, 7, 9}) {
     assert(!shouldSbcXqFallbackOnAvdtRej(0x29, 0x07, sig));
     assert(!shouldSbcXqFallbackOnAvdtRej(0xc1, 0x00, sig));
   }

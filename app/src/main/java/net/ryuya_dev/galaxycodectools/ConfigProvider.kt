@@ -91,10 +91,15 @@ class ConfigProvider : ContentProvider() {
             val entry = DexFeatureCache.decode(raw) ?: return null
             return if (writeCache(key, entry)) Bundle.EMPTY else null
         }
-        if (uid != Process.myUid() && uid != Process.BLUETOOTH_UID &&
-            !(uid == Process.SYSTEM_UID && (method == "read" || method == "report"))) {
-            throw SecurityException("UID $uid")
+        val allowed = when (method) {
+            TAKE_LE_AUDIO_PROBE, "report" -> uid == Process.myUid() ||
+                (uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth")
+            "read" -> uid == Process.myUid() ||
+                (uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth") ||
+                (uid == Process.SYSTEM_UID && (callingPackage == "com.android.settings" || isSystemCaller()))
+            else -> false
         }
+        if (!allowed) throw SecurityException("UID $uid")
         return when (method) {
             TAKE_LE_AUDIO_PROBE -> {
                 val deadline = probeRequestDeadline.getAndSet(0L)
@@ -145,7 +150,7 @@ class ConfigProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
 
     companion object {
-        internal val URI: Uri = Uri.parse("content://net.ryuya_dev.galaxycodectools.config")
+        internal val URI: Uri = Uri.parse("content://${BuildConfig.APPLICATION_ID}.config")
         internal val LOGS: Uri = URI.buildUpon().appendPath("logs").build()
         internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
         internal val LE_AUDIO_PROBE: Uri = URI.buildUpon().appendPath("le_audio_probe").build()

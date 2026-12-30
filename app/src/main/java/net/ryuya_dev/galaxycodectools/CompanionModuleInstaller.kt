@@ -205,20 +205,15 @@ internal object CompanionModuleInstaller {
     private fun installCommand(zip: File): String {
         val source = zip.absolutePath.replace("'", "'\\''")
         return $$"""
-            TMP_ZIP=/data/local/tmp/gct_companion_install.zip
-            if [ -d "$TMP_ZIP" ] && [ ! -L "$TMP_ZIP" ]; then
-                echo "一時ファイルの保存先がディレクトリです（$TMP_ZIP）" >&2
-                exit 1
-            fi
-            rm -f "$TMP_ZIP"
+            WORK=$(mktemp -d /data/adb/gct_companion_install.XXXXXX) || exit 1
+            chmod 0700 "$WORK" || { rm -rf "$WORK"; exit 1; }
+            trap 'rm -rf "$WORK"' EXIT
+            trap 'exit 1' HUP INT TERM
+            TMP_ZIP="$WORK/companion.zip"
             old_mask=$(umask)
             umask 077
             set -C
-            {
-                trap 'rm -f "$TMP_ZIP"' EXIT
-                trap 'exit 1' HUP INT TERM
-                cat '$$source'
-            } > "$TMP_ZIP" || exit 1
+            cat '$$source' > "$TMP_ZIP" || exit 1
             set +C
             umask "$old_mask"
             chmod 0600 "$TMP_ZIP" || exit 1
@@ -243,7 +238,7 @@ internal object CompanionModuleInstaller {
         """.trimIndent()
     }
 
-    internal class Output(stream: InputStream, maxBytes: Int = 64 * 1024) {
+    internal class Output(private val stream: InputStream, maxBytes: Int = 64 * 1024) {
         var timedOut = false
             private set
         private val bytes = ByteArrayOutputStream()
@@ -267,15 +262,20 @@ internal object CompanionModuleInstaller {
             thread(isDaemon = true, name = "CompanionOutput") { reader.run() }
         }
 
+        fun close() {
+            runCatching { stream.close() }
+            reader.cancel(true)
+        }
+
         fun collect(timeoutMs: Long = 2000): String {
             try {
                 reader.get(timeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: TimeoutException) {
                 // 子孫がパイプを保持していても、取得済みのマーカーと終了コードを使う。
                 timedOut = true
-                reader.cancel(true)
+                close()
             } catch (_: Exception) {
-                reader.cancel(true)
+                close()
             }
             return bytes.toString("UTF-8")
         }
@@ -289,10 +289,12 @@ internal object CompanionModuleInstaller {
         } catch (e: Exception) {
             return RootResult(false, e.toString(), rootDenied = true)
         }
+        var stdout: Output? = null
+        var stderr: Output? = null
         return try {
             process.outputStream.close()
-            val stdout = Output(process.inputStream, maxOutputBytes)
-            val stderr = Output(process.errorStream)
+            stdout = Output(process.inputStream, maxOutputBytes)
+            stderr = Output(process.errorStream)
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 // 一時ファイルを片付けるシェルの終了処理を待ってから、必要な場合だけ強制終了する。
                 process.destroy()
@@ -310,6 +312,9 @@ internal object CompanionModuleInstaller {
         } catch (e: Exception) {
             process.destroyForcibly()
             RootResult(false, e.toString())
+        } finally {
+            stdout?.close()
+            stderr?.close()
         }
     }
 }

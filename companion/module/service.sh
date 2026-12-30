@@ -37,6 +37,9 @@ use_ns=0
 bind_mounted=0
 
 fail_hal() {
+    if [ "${bind_mounted:-0}" = 1 ]; then
+        run_in_init_ns umount "$stock" >/dev/null 2>&1 || run_in_init_ns umount -l "$stock" >/dev/null 2>&1 || true
+    fi
     echo "$1: $2"
     resetprop debug.galaxycodectools.aptx_ad_hal 0
     resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
@@ -160,10 +163,28 @@ verify_hal() (
     # 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。
     [ -f "$target" ] && "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1 ||
         fail_hal patch_failed "パッチ済み HAL が存在しないか不正です"
+    cur_build=$(getprop ro.vendor.build.fingerprint 2>/dev/null || true)
+    if [ -n "$cur_build" ] && [ -f "$MODDIR/stock.build" ]; then
+        saved_build=$(cat "$MODDIR/stock.build" 2>/dev/null || true)
+        [ "$saved_build" = "$cur_build" ] ||
+            fail_hal patch_failed "ベンダービルドが変更されています"
+    fi
+    if [ "$use_ns" != 1 ]; then
+        self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+        init_ns=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+        [ -n "$self_ns" ] && [ "$self_ns" = "$init_ns" ] ||
+            fail_hal mount_failed "init 名前空間を確認できません"
+    fi
     if ! verify_mount; then
         if ! cmp -s "$stock" "$target" && { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } &&
            ! has_active_metamodule; then
             fail_hal no_metamodule "有効なマウント用メタモジュールがありません"
+        fi
+        if [ -f "$MODDIR/stock.sha256" ]; then
+            expected_sha=$(cat "$MODDIR/stock.sha256" 2>/dev/null || true)
+            live_sha=$(run_in_init_ns sha256sum "$stock" 2>/dev/null | awk '{print $1}' || true)
+            [ -n "$expected_sha" ] && [ "$live_sha" = "$expected_sha" ] ||
+                fail_hal patch_failed "純正 HAL のハッシュが一致しません"
         fi
         [ "$use_ns" = 1 ] && run_in_init_ns mount -o bind "$target" "$stock" && verify_mount ||
             fail_hal mount_failed "init 名前空間での HAL 検証に失敗しました"

@@ -40,9 +40,13 @@ public:
   unsigned sample(uint64_t nowUs, unsigned depth, unsigned kbps,
                   unsigned minimum, unsigned maximum = 5u) noexcept {
     const unsigned current = lhdcBitrateToIndex(kbps);
+    if (!current || minimum > 8u) {
+      *this = {};
+      return 0;
+    }
     const unsigned floor = std::max(minimum, 3u);
     const unsigned ceiling = std::clamp(maximum, floor, 8u);
-    if (!current || minimum > 8u || current < minimum || current > ceiling) {
+    if (current < minimum || current > ceiling) {
       *this = {};
       return 0;
     }

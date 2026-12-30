@@ -116,7 +116,7 @@ val companionTools = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
             .map { bin.resolve(it) }
             .firstOrNull { it.canExecute() }
             ?: return@firstNotNullOfOrNull null
-        val hostCompiler = listOf("clang++.exe", "clang.exe")
+        val hostCompiler = listOf("clang++.exe")
             .map { bin.resolve(it) }
             .firstOrNull { it.canExecute() }
         if (hostCompiler != null) {

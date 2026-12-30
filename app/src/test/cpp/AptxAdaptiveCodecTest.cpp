@@ -285,11 +285,11 @@ void resetPeer() {
 
 void checkAvdtClassification() {
   using Kind = AdaptiveAvdtRejKind;
-  for (auto sig : {0, 2, 5, 7, 8, 12}) {
+  for (auto sig : {0, 2, 7, 8, 9, 12}) {
     assert(classifyAptxAdaptiveAvdtRej(0xc1, 7, sig, 1) == Kind::Ignore);
     assert(classifyAptxAdaptiveAvdtRej(0x81, 1, sig, 0) == Kind::Ignore);
   }
-  for (auto sig : {3, 6, 9}) {
+  for (auto sig : {3, 5, 6}) {
     assert(classifyAptxAdaptiveAvdtRej(0x0f, 1, sig, 1) == Kind::Ignore);
     for (auto err : {0x12, 0x13, 0x14, 0x31})
       for (auto param : {0, 1, 7})
@@ -320,7 +320,7 @@ void checkPeerSepAbort() {
 }
 
 void checkTransientRetry() {
-  for (auto sig : {3, 9}) {
+  for (auto sig : {3, 5}) {
     for (auto err : {0x12, 0x13, 0x14, 0x31, 0x18, 0x81}) {
       resetAptxAdaptiveNegotiation();
       assert(!noteAptxAdaptiveAvdtResult(true, err, 1, sig, 4, 100));
@@ -373,7 +373,7 @@ void checkTransientRetry() {
   assert(consumeAptxAdaptiveTransientRetry(5501));
   assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 4);
   assert(reject(5502) == 1);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 1, 9, 1, 5503) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 1, 5, 1, 5503) == 2);
   assert(!consumeAptxAdaptiveTransientRetry(5503));
   assert(reject(5504) == 2);
   resetAptxAdaptiveNegotiation();
@@ -382,7 +382,7 @@ void checkTransientRetry() {
     assert(!reject(now));
     assert(consumeAptxAdaptiveTransientRetry(now));
   }
-  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 9, 1, 5509) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 5, 1, 5509) == 1);
   assert(!consumeAptxAdaptiveTransientRetry(5509));
   assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 7);
   resetAptxAdaptiveNegotiation();
@@ -842,7 +842,7 @@ void checkQtiWire(uint8_t *obj) {
   assert(build() == 66 && out == expected);
   for (auto rate : {0x10, 0x20, 0x80, 0xa0}) {
     wire[9] = rate;
-    capture(7, 1500);
+    capture(5, 1500);
     assert(build() == 66 && out[9] == (rate == 0x10 ? 2 : 8) && out[31] == rate);
   }
   cmd[23] = 0xf3;

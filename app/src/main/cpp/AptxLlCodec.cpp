@@ -110,16 +110,17 @@ void debugDump(void *, int) {}
 
 template<bool returnsStatus>
 const uintptr_t *methods(uintptr_t vtable) {
+  // Itanium C++ ABI: reserve vptr[-2] (offset-to-top) and vptr[-1] (type_info*).
   static const auto entries = [vtable] {
-    std::array<uintptr_t, 16> table{};
-    std::memcpy(table.data(), reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
-    table[layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
-    table[layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
-    table[layout.initSlot] = reinterpret_cast<uintptr_t>(init);
-    table[layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
+    std::array<uintptr_t, 18> table{};
+    std::memcpy(table.data() + 2, reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
+    table[2 + layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
+    table[2 + layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
+    table[2 + layout.initSlot] = reinterpret_cast<uintptr_t>(init);
+    table[2 + layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
     return table;
   }();
-  return entries.data();
+  return entries.data() + 2;
 }
 
 using EncoderInit = void (*)(void *, void *, void *, void *, void *, void *);
