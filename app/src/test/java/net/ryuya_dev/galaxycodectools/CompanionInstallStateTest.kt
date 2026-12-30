@@ -20,14 +20,47 @@ class CompanionInstallStateTest {
         assertTrue(canStageQhs(mapOf(SnapdragonGuard.COMPANION_VERSION to "30"), null))
     }
 
-    @Test fun enablingInactiveQhsNeedsRebootUnlessCanceled() {
-        assertEquals(10, nextQhsBootCount(enabled = true, currentlyActive = false, currentBootCount = 10))
-        assertEquals(Int.MIN_VALUE, nextQhsBootCount(enabled = false, currentlyActive = false, currentBootCount = 10))
+    @Test fun liveInstallKeepsMetamoduleWarningInSnackbarWithoutStagingAReboot() {
+        val stage = CompanionStage(bundled, 10, true)
+        assertTrue(stage.isPendingReboot(10, bundled))
+        for ((mode, label) in listOf(
+            "GCT_PERSISTED" to R.string.companion_live_applied,
+            "GCT_LIVE_ONLY_ROOT" to R.string.companion_live_only,
+            "GCT_INSTALL_FAILED" to R.string.companion_live_unsaved,
+        )) {
+            val live = InstallResult(RootResult(true, "$mode\nNo mount metamodule\nGCT_LIVE_APPLIED"))
+            assertTrue(live.success && live.liveApplied)
+            assertEquals(listOf(label, R.string.companion_metamodule_warning), live.liveMessageLabels())
+            assertEquals(null, live.pendingModule(bundled, 10))
+        }
+        val fallback = InstallResult(RootResult(true, "No mount metamodule\nGCT_PERSISTED"))
+        assertEquals(stage, fallback.pendingModule(bundled, 10))
+        assertTrue(fallback.liveMessageLabels().isEmpty())
+        assertEquals(null, InstallResult(RootResult(false, "GCT_INSTALL_FAILED")).pendingModule(bundled, 10))
     }
 
-    @Test fun disablingActiveQhsNeedsRebootUnlessCanceled() {
-        assertEquals(10, nextQhsBootCount(enabled = false, currentlyActive = true, currentBootCount = 10))
-        assertEquals(Int.MIN_VALUE, nextQhsBootCount(enabled = true, currentlyActive = true, currentBootCount = 10))
+    @Test fun liveInstallShowsBothRollbackAndMetamoduleWarningOnlyWhenReported() {
+        val normal = InstallResult(RootResult(true, "GCT_PERSISTED\nGCT_LIVE_APPLIED"))
+        assertEquals(listOf(R.string.companion_live_applied), normal.liveMessageLabels())
+        val result = InstallResult(RootResult(true,
+            "GCT_PERSISTED\nGCT_QHS_BT_FAILED\nGCT_LIVE_APPLIED\n! Hybrid Mount などのマウント用メタモジュールが見つかりません。"))
+        assertEquals(listOf(R.string.companion_live_applied, R.string.qhs_live_rollback,
+            R.string.companion_metamodule_warning), result.liveMessageLabels())
+        assertEquals(null, result.pendingModule(bundled, 10))
+    }
+
+    @Test fun onlyExplicitRebootMarkerStagesQhs() {
+        val live = QhsToggleResult.from(RootResult(true, "GCT_LIVE_APPLIED"))
+        val failed = QhsToggleResult.from(RootResult(false, "GCT_QHS_BT_FAILED"))
+        for (result in listOf(live, failed)) {
+            assertEquals(Int.MIN_VALUE, result.bootCountForChange(10))
+            val stage = CompanionStage(0, -1, qhsEnabled = result.success, qhsBootCount = result.bootCountForChange(10))
+            assertFalse(stage.isPendingReboot(10, bundled))
+        }
+        val pending = QhsToggleResult.from(RootResult(true, "GCT_NEEDS_REBOOT"))
+        val stage = CompanionStage(0, -1, qhsEnabled = false, qhsBootCount = pending.bootCountForChange(10))
+        assertEquals(false, stage.forBoot(10, bundled)?.qhsEnabled)
+        assertFalse(stage.isPendingReboot(11, bundled))
     }
 
     @Test fun qhsRebootBannerIsIndependentOfModuleUpdate() {
@@ -50,13 +83,45 @@ class CompanionInstallStateTest {
     }
 
     @Test fun rollbackClearsOptInUnlessUserHasExplicitlyStagedAnotherChange() {
-        for (state in listOf(QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED)) {
-            assertFalse(qhsPreference(true, null, state))
-            assertTrue(qhsPreference(true, true, state))
+        val pending = CompanionStage(0, -1, qhsEnabled = true, qhsBootCount = 10)
+        for (state in listOf("auto_rollback", "bt_failed", "disabled")) {
+            val props = mapOf(SnapdragonGuard.QHS_NVM_STATE to state)
+            assertFalse(qhsPreference(true, null, props))
+            assertTrue(qhsPreference(true, pending, props))
         }
-        assertFalse(qhsPreference(false, null, QhsNvmState.DISABLED))
-        assertTrue(qhsPreference(true, null, QhsNvmState.PATCH_FAILED))
-        assertFalse(qhsPreference(true, false, QhsNvmState.ACTIVE))
+        assertFalse(qhsPreference(false, null, emptyMap()))
+        assertTrue(qhsPreference(true, null, mapOf(SnapdragonGuard.QHS_NVM_STATE to "patch_failed")))
+        assertFalse(qhsPreference(true, pending.copy(qhsEnabled = false), mapOf(SnapdragonGuard.QHS_NVM to "1")))
+    }
+
+    @Test fun missingCompanionClearsSavedQhsOnlyWithoutLiveOrPendingState() {
+        val pending = CompanionStage(bundled, 10)
+        val blank = mapOf(SnapdragonGuard.QHS_NVM_STATE to "  ")
+        assertFalse(qhsPreference(true, null, emptyMap()))
+        assertFalse(qhsPreference(true, pending.forBoot(11, bundled), blank))
+        assertTrue(qhsPreference(true, pending, blank))
+        assertTrue(qhsPreference(true, null, active))
+        assertTrue(qhsPreference(true, null, mapOf(SnapdragonGuard.APM_FAST_SWITCH to "1")))
+        assertTrue(qhsPreference(false, null, mapOf(SnapdragonGuard.QHS_NVM to "1")))
+        assertTrue(qhsPreference(true, null, mapOf(SnapdragonGuard.QHS_NVM_STATE to "pending_mount")))
+    }
+
+    @Test fun unsavedInstallCanBeRetriedImmediatelyOnlyDuringItsBoot() {
+        for ((marker, issue) in listOf(
+            "GCT_LIVE_ONLY_ROOT" to LiveInstallIssue.LIVE_ONLY_ROOT,
+            "GCT_INSTALL_FAILED" to LiveInstallIssue.PERSISTENCE_FAILED,
+        )) {
+            val result = InstallResult(RootResult(true, "$marker\nGCT_LIVE_APPLIED"))
+            assertEquals(issue, result.liveIssue)
+            assertEquals(issue.label, result.liveMessageLabels().single())
+            val current = LiveInstallIssue.forBoot(issue.name, 10, 10)
+            assertEquals(issue, current)
+            assertFalse(CompanionInstallState.CURRENT.requiresConfirmation(current))
+            assertEquals(null, LiveInstallIssue.forBoot(issue.name, 10, 11))
+            assertEquals(null, InstallResult(RootResult(false, marker)).liveIssue)
+        }
+        assertEquals(null, InstallResult(RootResult(true, "GCT_PERSISTED")).liveIssue)
+        assertEquals(null, InstallResult(RootResult(true, "GCT_PERSISTED\nGCT_LIVE_APPLIED")).liveIssue)
     }
 
     @Test fun pendingRebootTakesPrecedenceOverLiveHal() {
@@ -64,7 +129,7 @@ class CompanionInstallStateTest {
             val state = companionInstallState(props, pendingReboot = true)
             assertEquals(CompanionInstallState.PENDING, state)
             assertEquals(R.string.companion_reinstall, state.actionLabel)
-            assertTrue(state.requiresConfirmation)
+            assertTrue(state.requiresConfirmation(null))
         }
     }
 
@@ -74,7 +139,7 @@ class CompanionInstallStateTest {
             val state = companionInstallState(props, pendingReboot = false)
             assertEquals(CompanionInstallState.INACTIVE, state)
             assertEquals(R.string.companion_install, state.actionLabel)
-            assertFalse(state.requiresConfirmation)
+            assertFalse(state.requiresConfirmation(null))
         }
     }
 
@@ -83,7 +148,7 @@ class CompanionInstallStateTest {
             val state = companionInstallState(props, pendingReboot = false)
             assertEquals(CompanionInstallState.OUTDATED, state)
             assertEquals(R.string.companion_update, state.actionLabel)
-            assertFalse(state.requiresConfirmation)
+            assertFalse(state.requiresConfirmation(null))
         }
     }
 
@@ -101,7 +166,7 @@ class CompanionInstallStateTest {
             val state = companionInstallState(props, pendingReboot = false)
             assertEquals(CompanionInstallState.CURRENT, state)
             assertEquals(R.string.companion_reinstall, state.actionLabel)
-            assertTrue(state.requiresConfirmation)
+            assertTrue(state.requiresConfirmation(null))
         }
     }
 }

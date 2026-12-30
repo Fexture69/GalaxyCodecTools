@@ -36,6 +36,7 @@ internal data class CodecSettings(
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
     val sbcXqOffloadSupported: Boolean = false,
+    val sbcXqDynamicOffloadGate: Boolean = false,
     val hfpLc3Swb: Boolean = false,
     val hfpAptxVoice: Boolean = false,
     val leAudioAuracastHighQuality: Boolean = false,
@@ -44,6 +45,9 @@ internal data class CodecSettings(
     val disableBluetoothMic: Boolean = false,
 ) {
     val sbcXqActive get() = masterEnabled && sbcXqMode != SbcXqMode.OFF
+    fun sbcXqChangedFrom(previous: CodecSettings) =
+        sbcXqMode != previous.sbcXqMode || sbcXqActive != previous.sbcXqActive
+
     // Samsung の ADSP はモノラル以外を Joint Stereo に固定するため、Dual Channel は使えない。
     val sbcXqHardwareOffload get() = false
     val sbcXqSoftwareOnly get() = sbcXqActive
@@ -298,7 +302,7 @@ internal object CodecPolicy {
     // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
     fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {
         if (!s.masterEnabled || type !in stock || (!s.lhdcv5Supported && type in 7..9)) return null
-        if (type == 0 && s.sbcXqSoftwareOnly) return -1
+        if (type == 0 && s.sbcXqSoftwareOnly && !s.sbcXqDynamicOffloadGate) return -1
         // 純正配列に送信番号 10 が含まれても、ソフトウェア専用のため登録しない。
         if (type == 10) return if (s.unlockAptxLl && original != -1) -1 else null
         return priority(s, type, original).takeIf {

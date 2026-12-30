@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | **한국어** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**최신 릴리스 `v0.3.39`**
+**최신 릴리스 `v0.3.42`**
 
 Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루투스 오디오 코덱을 해제·확장하고 수신 모드를 추가하는 Vector(Xposed) 모듈입니다.  
 **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus, SBC XQ**를 사용하거나 Galaxy를 **블루투스 오디오 수신기(A2DP Sink)**로 활용할 수 있습니다.
@@ -12,19 +12,20 @@ Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루�
 ## 주요 기능
 
 - **제한된 블루투스 코덱 해제**: 순정 **SBC / AAC / aptX / LDAC / SSC**와 함께 **aptX HD**, **LHDC v5**, **Opus (A2DP)**를 활성화합니다.
+- **앱 내 실시간 전환 ('오디오 제어' 탭)**: 개발자 옵션을 오갈 필요 없이 연결된 기기의 A2DP 코덱, 샘플 레이트, 비트 심도, 채널 모드, LDAC 음질, LHDC v5 비트레이트, SBC XQ, 저지연 모드(LL / ULL)는 물론 LE Audio의 기기별 켜기/끄기, 재생 프로파일/출력 구성, 게임 모드까지 앱 내에서 실시간으로 확인하고 변경할 수 있습니다(OS 설정과 양방향 동기화).
 - **LHDC v5 확장 (Android 17 / One UI 9 런타임 패치 및 비트레이트 선택)**:
   - Android 17 / One UI 9 환경의 삼성 내장 LHDC v5 인코더에서 발생하는 재생 실패 및 비정상 종료를 해결하기 위해 ARM64 명령어 패턴 검증에 기반한 안전한 런타임 패치(오버플로 검사, SEH 코덱 설정, 듀얼 오디오 큐 처리)를 자동으로 적용합니다.
-  - 설정 화면에서 **LHDC v5 비트레이트**를 직접 선택할 수 있습니다: **자동(Auto) / 500 kbps / 900 kbps / 1000 kbps** (수신 기기의 제한에 따라 실제 비트레이트가 낮아질 수 있습니다).
+  - **오디오 제어** 탭에서 **LHDC v5 비트레이트**를 직접 선택할 수 있습니다: **자동(Auto) / 500 kbps / 900 kbps / 1000 kbps** (수신 기기의 제한에 따라 실제 비트레이트가 낮아질 수 있습니다).
 - **SBC XQ 확장 (Dual Channel · 최대 EDR 3M 상한)**:
   - Dual Channel 지원 기기에서 표준 SBC(최대 328 kbps)를 크게 뛰어넘는 **44.1 kHz 최대 618 kbps (bitpool 53)** 및 **48 kHz 최대 648 kbps (bitpool 51)**까지 확장합니다.
   - 모드는 **끄기**, **자동 (권장 — EDR 3M 범위 내 최대 bitpool 선택)**, **EDR 3M · 최고 음질 (618 / 648 kbps)**, **EDR 3M · 안정성 우선 (552 / 600 kbps, bitpool 47)**, **EDR 2M · 안정성 우선 (453 / 492 kbps, bitpool 38)** 중에서 선택할 수 있습니다.
-  - **표준(AOSP 소프트웨어) vs. 삼성 오프로드 인코더 전환**: 삼성 ADSP는 SBC에서 Joint Stereo와 Mono만 지원하므로, SBC XQ를 활성화하면 SBC만 AOSP 소프트웨어 인코더로 전환되고 다른 코덱의 ADSP 오프로드 설정은 그대로 유지됩니다. Companion의 Bluetooth Audio HAL 패치는 **Dual Channel(채널 모드) 및 샘플 레이트(44.1 / 48 kHz)** 제한 해제도 지원합니다. 미지원 기기, bitpool 부족 또는 구성 거부 시 표준 SBC로 자동 폴백합니다.
+  - **동적 오프로드 게이트를 통한 표준 SBC ⇔ SBC XQ 실시간 전환**: 삼성 ADSP는 SBC에서 Joint Stereo와 Mono만 지원하므로, 동적 오프로드 게이트를 통해 **블루투스를 껐다 켜거나 재시작할 필요 없이** SBC만 AOSP 소프트웨어 인코더와 삼성 오프로드 사이에서 즉시 실시간으로 전환되어 모드 변경 및 켜기/끄기(표준 SBC ⇔ SBC XQ)가 바로 반영됩니다(다른 코덱의 ADSP 오프로드 설정은 그대로 유지되며, 실시간 전환 미지원 환경에서만 동기화 배너로 안내). Companion의 Bluetooth Audio HAL 패치는 **Dual Channel(채널 모드) 및 샘플 레이트(44.1 / 48 kHz)** 제한 해제도 지원합니다. 미지원 기기, bitpool 부족 또는 구성 거부 시 표준 SBC로 자동 폴백합니다.
 - **aptX Adaptive 및 aptX Lossless (실험적)**: 내장 Companion 모듈을 설치하면 Snapdragon ADSP 기반의 **aptX Adaptive (44.1 / 48 / 96 kHz)**와 **aptX Lossless (QHS, 44.1 kHz)**를 사용할 수 있습니다.
 - **QHS / aptX Adaptive 안정화 및 연결 복구**:
   - 개선된 삼성 A2DP 구성 응답 추적 및 재시도 로직을 통해 aptX Adaptive의 AVDTP 협상 실패 시 자동 복구와 정확한 QHS 상태 동기화를 지원합니다.
   - **멀티포인트, 재부팅 후 첫 연결 및 SBC XQ 전환 시 스피커 폴백 복구**: A2DP 출력 등록 실패로 기기 스피커로 폴백되는 현상(재부팅 후 첫 연결, 멀티포인트 연결, SBC XQ 전환, VoIP 통화 포함)을 감지하여 자동으로 블루투스 오디오 라우팅을 복구합니다.
-  - **앱 내 블루투스 프로세스 재시작 및 동기화 배너**: 설정과 실제 블루투스 상태가 불일치할 때(SBC 인코더 전환 대기, 일부 훅 미적용 등) 동기화 배너를 표시하며, 앱 내에서 원탭으로 `com.android.bluetooth`를 재시작할 수 있습니다(루트 권한 필요).
-- **ADSP 하드웨어 오프로드 확장**: **aptX HD**, **AAC**, **LDAC**의 ADSP 하드웨어 오프로드를 확장하여 전력 소모를 줄이고 안정적인 재생을 지원합니다.
+  - **앱 내 블루투스 프로세스 재시작 및 동기화 배너**: 설정과 실제 블루투스 상태가 불일치할 때(일부 훅 미적용 또는 동적 전환 미지원 환경에서의 SBC 인코더 전환 대기 등) 동기화 배너를 표시하며, 앱 내에서 원탭으로 `com.android.bluetooth`를 재시작할 수 있습니다(루트 권한 필요).
+- **ADSP 하드웨어 오프로드 확장 및 AVDTP 안정화**: **aptX HD**, **AAC**, **LDAC**의 ADSP 하드웨어 오프로드를 확장하여 전력 소모를 줄이고 안정적인 재생을 지원하며, AVDTP `SETCONFIG`의 일시적 경합 거부에 대한 범용 자동 재시도로 AAC 오프로드 및 실시간 코덱 전환 시 의도치 않은 폴백을 방지합니다.
 - **코덱 우선순위 및 저지연 모드**: 순정 순서, 고음질 우선, 저지연 우선 또는 사용자 지정 순서를 선택할 수 있으며, 선택적 저지연 모드(LL / ULL)도 설정할 수 있습니다.
 - **고속 샘플 레이트(kHz) 전환**: 이벤트 기반 `system_server` 훅(유휴 웨이크업 0)이 A2DP 구성 변경 시 불필요한 음소거와 페이드인을 억제합니다. 지원 기기에서는 Companion의 Audio Policy Manager(APM) 패치가 오디오 재개까지의 지연 시간을 더욱 단축합니다.
 - **LE Audio 확장 (실험적)**: 타사 듀얼 모드 이어버드(Bluetooth Classic + LE Audio)에 대한 삼성의 LE Audio 제한을 해제하여 재페어링 없이 원탭으로 다시 검색하고 연결할 수 있습니다.
@@ -47,17 +48,17 @@ Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루�
 
 | 코덱 | 송신 (Source) | 수신 (Sink) | ADSP 오프로드 | 필요 조건 | 비고 |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | 전용 | Companion + QHS 켜기 (재부팅) | **44.1 kHz 전용.** 5/6 GHz Wi-Fi(또는 Wi-Fi 끄기) 및 호환 헤드셋 필요 |
-| **aptX Adaptive** | ✅ | — | 전용 | Companion (재부팅) | 44.1 / 48 / 96 kHz (24-bit). 저지연(LL/ULL)은 48 kHz 전용 |
+| **aptX Lossless** | ✅ | — | 전용 | Companion + QHS 켜기 (일반적으로 재부팅 없이 즉시 적용) | **44.1 kHz 전용.** 5/6 GHz Wi-Fi(또는 Wi-Fi 끄기) 및 호환 헤드셋 필요 |
+| **aptX Adaptive** | ✅ | — | 전용 | Companion (일반적으로 재부팅 없이 즉시 적용) | 44.1 / 48 / 96 kHz (24-bit). 저지연(LL/ULL)은 48 kHz 전용 |
 | **aptX HD** | ✅ | — | ✅ | 앱만 필요 | SW 및 HW 오프로드 모두 지원 |
 | **LHDC v5** | ✅ | — | — | 앱만 필요 | 내장 인코더 해제. Android 17 / One UI 9 런타임 패치 및 비트레이트 선택(Auto / 500 / 900 / 1000 kbps) 지원 |
 | **Opus (A2DP)** | ✅ | ✅ | — | 앱만 필요 | 송신 및 수신 모두 지원 |
 | **LDAC** | ✅ (순정) | — | ✅ (선택) | 앱만 필요 (\*) | \*모든 음질 모드에서 오프로드 사용 시 Companion 권장 (기본값 꺼짐) |
 | **AAC** | ✅ (순정) | ✅ | ✅ | 앱만 필요 | iPhone / Mac 고음질 수신 지원 |
-| **SBC XQ** | ✅ (옵트인) | — | — (AOSP SW) | 앱만 필요 (전환 시 BT 재시작) | Dual Channel 최대 618 / 648 kbps (44.1 / 48 kHz); 표준 SBC와 전환 가능 |
+| **SBC XQ** | ✅ (옵트인) | — | — (AOSP SW) | 앱만 필요 (실시간 전환 지원) | Dual Channel 최대 618 / 648 kbps (44.1 / 48 kHz); 표준 SBC와 전환 가능 |
 | **aptX / SBC / SSC** | ✅ (순정) | SBC만 ✅ | ✅ (순정) | 앱만 필요 | 순정 코덱 그대로 사용 가능 |
 
-- 해제된 코덱은 개발자 옵션(**블루투스 오디오 코덱**)에도 표시되며, 재생 중에 샘플 레이트(44.1 / 48 / 96 kHz)를 실시간으로 전환할 수 있습니다.
+- 앱의 **오디오 제어** 탭이나 개발자 옵션(**블루투스 오디오 코덱**)에서 재생 중에 코덱 및 샘플 레이트(44.1 / 48 / 96 kHz)를 실시간으로 전환할 수 있습니다.
 - aptX Adaptive / Lossless의 상세 동작, 제약 사항 및 실기기 ADSP 측정 데이터는 [aptX Adaptive / Lossless (QHS) Specifications & Constraints](APTX_ADAPTIVE_LOSSLESS_SPECS.en.md)를 참고하세요.
 
 **LE Audio / HFP**
@@ -97,12 +98,13 @@ Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루�
 
 ## Companion 사용 방법 (선택 사항)
 
-1. 앱의 **설정** 탭에서 **aptX Adaptive (R2.1 / R2.2)** 항목 아래의 **내장 모듈 설치**를 탭하고 루트 권한을 허용합니다.
-2. 설정 화면 상단의 배너에서 **일반 재부팅**을 수행합니다(소프트 리부트로는 HAL이 적용되지 않습니다).
-   - 고속 전환용 APM 패치는 지원 기기에서 자동 적용됩니다. 진단 리포트의 `[Snapshot]` 항목 아래 `apm_fast_switch`에서 적용 상태를 확인할 수 있습니다.
-3. aptX Adaptive를 사용하려면 **aptX Adaptive (R2.1 / R2.2)**를 켜고 블루투스를 껐다 켠 뒤 호환 헤드폰을 연결합니다.
-4. **aptX Lossless (QHS, 실험적)**도 사용하려면 같은 화면에서 **aptX Lossless**를 켜고 다시 한 번 **일반 재부팅**하세요.
-   - **물리적 시스템 파티션이나 서명된 펌웨어는 일절 수정하지 않습니다.** 모든 작업은 메모리 오버레이로만 동작하므로(temproot 안전) 스위치를 끄고 재부팅하면 순정 상태로 복원됩니다.
+1. 앱의 **설정** 탭에서 **aptX Adaptive (R2.1 / R2.2)** 항목 아래의 내장 Companion 모듈 **설치**를 탭하고 루트 권한을 허용합니다.
+   - `mount --bind`와 Audio HAL / `audioserver` / 블루투스 프로세스 자동 재시작을 통해 **일반적으로 기기 재부팅(일반 재부팅/소프트 리부트) 0회로 그 자리에서 즉시 실시간 적용됩니다** (실시간 적용이 불가능한 환경에서만 재부팅을 안내하며, 재부팅 후에도 유지하려면 메타모듈 방식의 KernelSU 등에서 Hybrid Mount 같은 마운트 메타모듈이 필요합니다).
+   - 고속 전환용 APM 패치도 지원 기기에서 자동 적용됩니다. 진단 리포트의 `[Snapshot]` 항목 아래 `apm_fast_switch`에서 적용 상태를 확인할 수 있습니다.
+2. aptX Adaptive를 사용하려면 **aptX Adaptive (R2.1 / R2.2)**를 켜고(안내가 표시되면 블루투스를 껐다 켠 뒤) 호환 헤드폰을 연결합니다.
+3. **aptX Lossless (QHS, 실험적)**도 사용하려면 같은 화면에서 **aptX Lossless**를 켜고 바로 활성화합니다.
+   - QHS BT NVM 오버레이 역시 **일반적으로 기기 재부팅 없이 그 자리에서 즉시 실시간 적용됩니다** (실시간 적용이 불가능한 환경에서만 재부팅 안내).
+   - **물리적 시스템 파티션이나 서명된 펌웨어는 일절 수정하지 않습니다.** 모든 작업이 재부팅 없이 메모리 오버레이로만 동작하므로 temproot 환경에서도 쾌적하고 안전하게 사용할 수 있습니다(스위치를 끄거나 영구 마운트 없이 재부팅하면 순정 상태로 복원됩니다).
    - 음악 재생 중 **진단** 탭에서 **실시간 ADSP 데이터 캡처 (3초)**를 탭하면 실시간 QHS 상태, 블루투스 레벨, Lossless 인코더 상태를 확인할 수 있습니다.
 
 ---
@@ -111,7 +113,7 @@ Snapdragon 탑재 Samsung Galaxy 기기에서 순정 상태로 제한된 블루�
 
 - **aptX Lossless / 96 kHz 고비트레이트에는 5 GHz / 6 GHz Wi-Fi(또는 Wi-Fi 끄기)를 권장합니다**: 2.4 GHz Wi-Fi에 연결된 상태에서는 블루투스 공존 제어가 작동해 링크 레벨 상한이 낮아지므로 Lossless가 동작하지 않거나 96 kHz 비트레이트가 제한됩니다.
 - **저지연 모드(LL / ULL)는 48 kHz 전용입니다**: 44.1 kHz(Lossless) 및 96 kHz에서는 자동으로 고음질(HQ) 모드로 동작합니다. 끊김이 잦다면 꺼 주세요.
-- **SBC XQ 전환**: SBC XQ를 켜거나 끌 때는 동기화 배너의 안내에 따라 블루투스 프로세스를 재시작해야 SBC가 AOSP 소프트웨어 인코더와 삼성 순정 오프로드 사이에서 확실하게 전환됩니다.
+- **SBC XQ 전환**: 동적 오프로드 게이트 지원 환경에서는 블루투스를 재시작하지 않아도 SBC XQ 켜기/끄기(표준 SBC ⇔ SBC XQ) 및 각 모드 변경이 즉시 반영됩니다(미지원 환경에서만 동기화 배너를 통해 블루투스 프로세스 재시작을 안내합니다).
 - **수신기(A2DP Sink) 동시 슬롯 제한**: 송신(Source) 코덱 8개를 모두 활성화한 상태에서는 수신(Sink) 측에서 **SBC + 추가 코덱 1개(기본값 AAC)**만 광고할 수 있습니다. AAC와 Opus를 모두 수신하려면 해제한 송신 코덱 중 1개를 꺼 주세요.
 - **문제 해결**: 소리가 나지 않거나 동작이 불안정하면 해당 스위치를 끄고 블루투스 프로세스를 재시작하거나 **진단** 탭에서 충돌 보호를 초기화하세요. 물리 파티션을 건드리지 않으므로 모듈을 제거하고 재부팅하면 언제든 순정 상태로 돌아갑니다.
 
@@ -139,7 +141,7 @@ APK 빌드 시 Android NDK로 Companion ZIP을 생성해 함께 번들링합니�
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-네이티브 C++ 단위 테스트(`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`)는 `app/src/test/cpp`에 있습니다.
+네이티브 C++ 단위 테스트(`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `AvdtTransientRetryTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`)는 `app/src/test/cpp`에 있습니다.
 
 </details>
 

@@ -16,9 +16,22 @@ qhs_enabled() {
     [ -f "$qhs_flag" ] && [ "$(cat "$qhs_flag")" = 1 ]
 }
 
+qhs_vendor_link() {
+    # 独立パーティション向けにインストーラが作る、モジュール直下の実ディレクトリへのリンクだけを許可する。
+    [ -d "$1/system" ] && [ ! -L "$1/vendor" ] && [ -d "$1/vendor" ] || return 1
+    # コマンド置換でリンク先に含まれる末尾の改行を落とさないよう、終端に印を付ける。
+    vendor_link=$(readlink -n "$1/system/vendor" 2>/dev/null && printf '.') || return 1
+    vendor_link=${vendor_link%.}
+    case "$vendor_link" in
+        ../vendor|./../vendor) return 0 ;;
+        /*) [ "$vendor_link" = "$1/vendor" ] ;;
+        *) return 1 ;;
+    esac
+}
+
 qhs_safe_tree() {
-    # 親ディレクトリがリンクに置換されているときは、モジュール外へ辿らない。
-    [ ! -L "$1" ] && [ ! -L "$1/system" ] && [ ! -L "$1/system/vendor" ]
+    [ ! -L "$1" ] && [ ! -L "$1/system" ] || return 1
+    [ ! -L "$1/system/vendor" ] || qhs_vendor_link "$1"
 }
 
 qhs_clear_overlay() {
@@ -111,7 +124,26 @@ qhs_stage() {
        [ "$(cat "$MODDIR/qhs_nvm.name")" != "$qhs_name" ]; then
         qhs_clear_overlay "$MODDIR" || return 1
     fi
-    mkdir -p "$qhs_overlay" && [ ! -d "$qhs_target" ] && [ ! -L "$qhs_target" ] || return 1
+    # APM だけで導入した端末では、独立した vendor 用の構造を初回の有効化時に補う。
+    if { [ "$MODDIR" = "$qhs_current" ] || [ "$MODDIR" = "$qhs_update" ]; } &&
+       [ ! -e "$MODDIR/system/vendor" ] && [ ! -L "$MODDIR/system/vendor" ] &&
+       [ ! -e "$MODDIR/vendor" ] && [ ! -L "$MODDIR/vendor" ] &&
+       [ -L /system/vendor ] && [ -d /vendor ] && [ ! -L /vendor ]; then
+        mkdir -p "$MODDIR/vendor" "$MODDIR/system" &&
+            chmod 0755 "$MODDIR/vendor" "$MODDIR/system" &&
+            chcon u:object_r:vendor_file:s0 "$MODDIR/vendor" &&
+            ln -s ../vendor "$MODDIR/system/vendor" || {
+                rmdir "$MODDIR/vendor" 2>/dev/null || true
+                return 1
+            }
+    fi
+    mkdir -p "$qhs_overlay" || return 1
+    # 呼び出し元の umask にかかわらず、次回起動時に Bluetooth HAL が参照できる権限とラベルに揃える。
+    [ ! -d "$MODDIR/system" ] || chmod 0755 "$MODDIR/system" || return 1
+    [ -L "$MODDIR/system/vendor" ] || [ ! -d "$MODDIR/system/vendor" ] || chmod 0755 "$MODDIR/system/vendor" || return 1
+    [ -L "$MODDIR/vendor" ] || [ ! -d "$MODDIR/vendor" ] || chmod 0755 "$MODDIR/vendor" || return 1
+    chmod 0755 "$qhs_overlay" && chcon u:object_r:vendor_firmware_file:s0 "$qhs_overlay" || return 1
+    [ ! -L "$qhs_target" ] && [ ! -d "$qhs_target" ] || return 1
     # 置換ファイルはモジュール内だけに生成し、必要な権限とラベルを設定してから公開する。
     prepared="$MODDIR/qhs_prepared"
     "$qhs_patcher" bt-nvm "$qhs_stock" "$prepared" &&
@@ -163,16 +195,51 @@ qhs_rollback() {
     qhs_clear_overlay "$qhs_update"
 }
 
+# 参照元を指定した場合は最上段だけを照合し、指定がない場合は単独マウントに限定する。
+file_mount() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        awk -v path="$1" -v source="${2:-}" '
+            $5 == path {
+                count++
+                top=$4
+            }
+            END {
+                if (source == "") exit (count != 1)
+                # /data が別パーティションなら第4列は /adb 等から始まる。
+                exit !(count && (top == source || (source ~ /^\/data\// && top == substr(source, 6))))
+            }
+        ' "${GALAXY_CODEC_PROC:-/proc}/1/mountinfo" 2>/dev/null
+}
+
+# 親を覆う最長のマウントポイントを探す。同じ深さなら最後の行を優先する。
+parent_tmpfs() {
+    awk -v parent="${1%/*}" '
+        ($5 == "/" || $5 == parent || index(parent, $5 "/") == 1) && length($5) >= longest {
+            longest=length($5)
+            for (i=7; i<NF; i++) {
+                if ($i == "-") { fs=$(i+1); break }
+            }
+        }
+        END { exit (fs != "tmpfs") }
+    ' "${GALAXY_CODEC_PROC:-/proc}/1/mountinfo" 2>/dev/null
+}
+
+detach_file() {
+    file_mount "$@" || return 1
+    run_in_init_ns umount "$1" || { file_mount "$@" && run_in_init_ns umount -l "$1"; }
+}
+
 qhs_detach() {
     # 自分で追加した bind か、同じ置換ファイルの単独マウントだけを外す。
     if [ "$qhs_bind" = 1 ]; then
-        run_in_init_ns umount "$qhs_stock" || run_in_init_ns umount -l "$qhs_stock" ||
+        detach_file "$qhs_stock" "$qhs_target" ||
             echo "QHS の bind を解除できません。通常再起動が必要です。"
     elif qhs_safe_tree "$MODDIR" && [ ! -L "$qhs_overlay" ] &&
-         qhs_valid_name "$1" && [ -f "$qhs_overlay/$1" ] &&
-         awk -v path="$qhs_dir/$1" '$5 == path { found=1 } END { exit !found }' /proc/1/mountinfo 2>/dev/null &&
+         qhs_valid_name "$1" && [ ! -L "$qhs_overlay/$1" ] && [ -f "$qhs_overlay/$1" ] &&
+         file_mount "$qhs_dir/$1" && ! parent_tmpfs "$qhs_dir/$1" &&
          nsenter -t 1 -m -- cmp -s "$qhs_dir/$1" "$qhs_overlay/$1"; then
-        nsenter -t 1 -m -- umount "$qhs_dir/$1" || nsenter -t 1 -m -- umount -l "$qhs_dir/$1" ||
+        nsenter -t 1 -m -- umount "$qhs_dir/$1" ||
+            { file_mount "$qhs_dir/$1" && nsenter -t 1 -m -- umount -l "$qhs_dir/$1"; } ||
             echo "QHS の先行マウントを解除できません。通常再起動が必要です。"
     fi
 }
@@ -183,6 +250,10 @@ qhs_fail() {
         qhs_detach "${qhs_target##*/}"
     elif [ -f "$MODDIR/qhs_nvm.name" ]; then
         qhs_detach "$(cat "$MODDIR/qhs_nvm.name")"
+    fi
+    # 起動後に HAL を切り替えた場合だけ、解除後の純正 NVM で復帰させる。
+    if [ "$qhs_bind" = 1 ] && [ -n "${bt_enabled:-}" ]; then
+        bt_resume || echo "Bluetooth HAL を復帰できません。通常再起動が必要です。"
     fi
     qhs_clear_overlay "$MODDIR"
     rm -f "$MODDIR/qhs_prepared" "$MODDIR/qhs_stock.sha256.tmp"
@@ -223,6 +294,11 @@ qhs_load_target() {
     qhs_valid_name "$qhs_name" || { qhs_name=; return 1; }
     qhs_stock="$qhs_dir/$qhs_name"
     qhs_target="$qhs_overlay/$qhs_name"
+    # 独立した vendor では mountinfo に記録されるリンク解決後の参照元で照合する。
+    if [ -L "$MODDIR/system/vendor" ]; then
+        qhs_vendor_link "$MODDIR" || return 1
+        qhs_target="$MODDIR/vendor/firmware/$qhs_name"
+    fi
 }
 
 qhs_can_check_init() {
@@ -254,6 +330,94 @@ qhs_mount() {
     qhs_verify_mount || qhs_fail mount_failed
 }
 
+# 再起動と経過観察で対象の実装を揃える。
+qhs_bt_services="${GALAXY_CODEC_BT_HAL_BIN:-android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti}"
+
+# 数字の PID に限定し、init やプロセスグループ宛てのシグナルを防ぐ。
+restart_running() {
+    for service_pid in $(pidof "$1" 2>/dev/null); do
+        case "$service_pid" in ''|*[!0-9]*|0*|1) continue ;; esac
+        if ! kill "$service_pid" 2>/dev/null; then
+            # 列挙後に自発的に終了した場合は、残りのプロセスの処理を続ける。
+            if kill -0 "$service_pid" 2>/dev/null; then return 1; fi
+            continue
+        fi
+        if [ "${2:-}" = bt ]; then
+            # 実装ごとに複数の PID が返る場合も、終了を要求した組をすべて保持する。
+            killed_bt_pids="$killed_bt_pids $1:$service_pid"
+        fi
+    done
+}
+
+bt_wait_state() {
+    command -v cmd >/dev/null 2>&1 || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$1" cmd bluetooth_manager "wait-for-state:$2" >/dev/null 2>&1
+    else
+        cmd bluetooth_manager "wait-for-state:$2" >/dev/null 2>&1
+    fi
+}
+
+bt_cycled=0
+bt_pause() {
+    bt_enabled=0
+    # One UI ではオフでも BLE スキャン用のプロセスが残るため、設定値を優先する。
+    bt_setting=$(settings get global bluetooth_on 2>/dev/null | tr -d '\r\n')
+    case "$bt_setting" in
+        1) ;;
+        0) return 0 ;;
+        *) [ -n "$(pidof com.android.bluetooth 2>/dev/null)" ] || return 0 ;;
+    esac
+    bt_enabled=1
+    bt_cycled=1
+    cmd bluetooth_manager disable >/dev/null 2>&1 || svc bluetooth disable >/dev/null 2>&1 || true
+    if ! bt_wait_state 6 STATE_OFF; then
+        remaining=5
+        while [ "$remaining" -gt 0 ]; do
+            [ "$(settings get global bluetooth_on 2>/dev/null | tr -d '\r\n')" = 0 ] && break
+            [ -n "$(pidof com.android.bluetooth 2>/dev/null)" ] || break
+            [ "$SLEEP_SEC" = 0 ] || sleep "$SLEEP_SEC"
+            remaining=$((remaining - 1))
+        done
+    fi
+}
+
+bt_hal_ready() {
+    new_bt_pid=
+    for service in $qhs_bt_services; do
+        for current_pid in $(pidof "$service" 2>/dev/null); do
+            case "$current_pid" in ''|*[!0-9]*|0*|1) continue ;; esac
+            case " $killed_bt_pids " in
+                *" $service:$current_pid "*)
+                    if kill -0 "$current_pid" 2>/dev/null; then return 1; fi ;;
+                *) new_bt_pid=$current_pid ;;
+            esac
+        done
+    done
+    [ -n "$new_bt_pid" ]
+}
+
+bt_resume() {
+    killed_bt_pids=
+    restart_status=0
+    for service in $qhs_bt_services; do
+        restart_running "$service" bt || restart_status=1
+    done
+    # 終了途中の旧 HAL を健全性確認の初回サンプルに含めない。
+    if [ -n "$killed_bt_pids" ]; then
+        remaining=5
+        while [ "$remaining" -gt 0 ] && ! bt_hal_ready; do
+            [ "$SLEEP_SEC" = 0 ] || sleep "$SLEEP_SEC"
+            remaining=$((remaining - 1))
+        done
+    fi
+    if [ "$bt_enabled" = 1 ]; then
+        cmd bluetooth_manager enable >/dev/null 2>&1 || svc bluetooth enable >/dev/null 2>&1 || true
+        bt_wait_state 8 STATE_ON || true
+    fi
+    return "$restart_status"
+}
+
 qhs_bt_healthy() {
     bt_bin=${GALAXY_CODEC_BT_HAL_BIN:-}
     previous_pid=
@@ -265,8 +429,7 @@ qhs_bt_healthy() {
             pid=$(pidof "$bt_bin" 2>/dev/null) || pid=
         else
             # 最初に稼働を確認した実装だけを追跡し、消滅時に別の HAL へ乗り換えない。
-            for candidate in android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti \
-                             android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti; do
+            for candidate in $qhs_bt_services; do
                 pid=$(pidof "$candidate" 2>/dev/null) || pid=
                 if [ -n "$pid" ]; then
                     bt_bin=$candidate
@@ -284,6 +447,12 @@ qhs_bt_healthy() {
         [ "$sample" = 6 ] || [ "$SLEEP_SEC" = 0 ] || sleep "$SLEEP_SEC"
     done
     return 0
+}
+
+qhs_resume_and_check() {
+    bt_resume && qhs_bt_healthy || return 1
+    # 有効だった HAL が再起動後に一度も現れない場合も、健全とは判定しない。
+    [ "$bt_enabled" != 1 ] || [ -z "$killed_bt_pids" ] || [ -n "$previous_pid" ]
 }
 
 qhs_wait_for_boot() {
@@ -326,10 +495,16 @@ qhs_service() {
     qhs_enabled && [ -e "$qhs_pending" ] || qhs_fail disabled
     qhs_check_live
     qhs_mount
-    if ! qhs_bt_healthy; then
+    if [ "$qhs_bind" = 1 ]; then
+        # 起動後に追加した bind は、既に純正 NVM を読んだ HAL に再読み込みさせる。
+        bt_pause
+        qhs_resume_and_check
+    else
+        qhs_bt_healthy
+    fi || {
         qhs_rollback
         qhs_fail bt_failed
-    fi
+    }
     qhs_check_live
     qhs_enabled && [ -e "$qhs_pending" ] || qhs_fail disabled
     qhs_verify_mount || qhs_fail mount_failed

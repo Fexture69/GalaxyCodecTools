@@ -21,11 +21,16 @@ internal data class LeAudioCodecSpec(
         current != null && codecType == current.codecType && sampleRate == current.sampleRate &&
             bitsPerSample == current.bitsPerSample && channelCount == current.channelCount &&
             frameDuration == current.frameDuration && octetsPerFrame == current.octetsPerFrame
+
+    fun matchesManualOutput(current: LeAudioCodecSpec?) =
+        matchesCurrent(current) && vendorLabel == current?.vendorLabel
 }
 
 internal object LeAudioPolicy {
     const val UUID_LE_AUDIO = "0000184e-0000-1000-8000-00805f9b34fb"
     const val UUID_BASS = "0000184f-0000-1000-8000-00805f9b34fb"
+    const val UUID_A2DP_SINK = "0000110b-0000-1000-8000-00805f9b34fb"
+    const val UUID_HFP = "0000111e-0000-1000-8000-00805f9b34fb"
     const val CONNECTION_POLICY_FORBIDDEN = 0
     const val CONNECTION_POLICY_ALLOWED = 100
     const val QUALITY_HIGH = 1
@@ -50,6 +55,12 @@ internal object LeAudioPolicy {
 
     fun hasBassUuid(uuidStrings: Iterable<String>) =
         uuidStrings.any { it.equals(UUID_BASS, ignoreCase = true) }
+
+    fun hasA2dpSinkUuid(uuidStrings: Iterable<String>) =
+        uuidStrings.any { it.equals(UUID_A2DP_SINK, ignoreCase = true) }
+
+    fun hasHfpUuid(uuidStrings: Iterable<String>) =
+        uuidStrings.any { it.equals(UUID_HFP, ignoreCase = true) }
 
     fun hasLeAudioOrBassUuid(uuidStrings: Iterable<String>) = uuidStrings.any {
         it.equals(UUID_LE_AUDIO, ignoreCase = true) || it.equals(UUID_BASS, ignoreCase = true)
@@ -82,6 +93,7 @@ internal object LeAudioPolicy {
     const val SAMPLE_RATE_48000 = 128
     const val SAMPLE_RATE_88200 = 256
     const val SAMPLE_RATE_96000 = 512
+    private const val MEDIA_SAMPLE_RATES = SAMPLE_RATE_44100 or SAMPLE_RATE_48000 or SAMPLE_RATE_88200 or SAMPLE_RATE_96000
     const val BITS_PER_SAMPLE_16 = 1
     const val BITS_PER_SAMPLE_24 = 2
     const val BITS_PER_SAMPLE_32 = 8
@@ -135,10 +147,15 @@ internal object LeAudioPolicy {
         .thenBy { it.octetsPerFrame }
 
     // 能力が複数ビットで通知された場合は、同じ候補の範囲内で要求値を一つに絞る。
-    private fun LeAudioCodecSpec.resolve(mode: LeAudioMode, preferredFrame: Int = 0): LeAudioCodecSpec {
+    private fun LeAudioCodecSpec.resolve(
+        mode: LeAudioMode, preferredFrame: Int = 0, preferredRate: Int = 0,
+    ): LeAudioCodecSpec {
         val lowLatency = mode == LeAudioMode.LOW_LATENCY
-        val rate = if (lowLatency && sampleRate and SAMPLE_RATE_48000 != 0) SAMPLE_RATE_48000
-            else sampleRate.takeHighestOneBit()
+        val rate = when {
+            sampleRate and preferredRate != 0 -> (sampleRate and preferredRate).takeHighestOneBit()
+            lowLatency && sampleRate and SAMPLE_RATE_48000 != 0 -> SAMPLE_RATE_48000
+            else -> sampleRate.takeHighestOneBit()
+        }
         val bits = bitsPerSample.takeHighestOneBit()
         // 左右のイヤホンで別の ASE を使う構成では、各 ASE の 1 チャネルを優先する。
         val channels = channelCount.takeLowestOneBit()
@@ -174,6 +191,49 @@ internal object LeAudioPolicy {
         else -> listOf(0)
     }
 
+    private fun choices(mask: Int): List<Int> = buildList {
+        var remaining = mask
+        do {
+            add(remaining.takeLowestOneBit())
+            remaining = remaining and (remaining - 1)
+        } while (remaining != 0)
+    }
+
+    // 同じ出力能力に通話用レートも含まれるため、メディア用レートがある機器ではそれだけを使う。
+    private fun List<LeAudioCodecSpec>.mediaOutputsIfAvailable(): List<LeAudioCodecSpec> =
+        filter { it.sampleRate and MEDIA_SAMPLE_RATES != 0 }.ifEmpty { this }
+
+    // 別々の能力に含まれるレートとフレーム長を混ぜず、画面と送信直前の検証で同じ候補を使う。
+    fun manualOutputs(
+        selectable: List<LeAudioCodecSpec>, current: LeAudioCodecSpec? = null,
+    ): List<LeAudioCodecSpec> = buildList {
+        for (capability in selectable) {
+            if (capability.codecType == CODEC_INVALID || capability.sampleRate < 0 ||
+                capability.bitsPerSample < 0 || capability.frameDuration < 0) continue
+            for (rate in choices(capability.sampleRate)) {
+                for (bits in choices(capability.bitsPerSample)) {
+                    for (frame in choices(capability.frameDuration)) {
+                        // 範囲で通知された候補では、範囲内の再生中の値も選択済みとして扱う。
+                        val playing = current?.takeIf {
+                            it.codecType == capability.codecType && it.vendorLabel == capability.vendorLabel &&
+                                it.sampleRate == rate && it.bitsPerSample == bits && it.frameDuration == frame
+                        }
+                        val channels = playing?.channelCount?.takeIf { it and capability.channelCount != 0 }
+                            ?: capability.channelCount.takeLowestOneBit()
+                        val spec = capability.copy(priority = CODEC_PRIORITY_HIGHEST, sampleRate = rate,
+                            bitsPerSample = bits, frameDuration = frame, channelCount = channels)
+                        val octets = playing?.octetsPerFrame?.takeIf {
+                            spec.octetsPerFrame == 0 && it > 0 && it >= spec.minOctetsPerFrame &&
+                                (spec.maxOctetsPerFrame == 0 || it <= spec.maxOctetsPerFrame)
+                        } ?: spec.frameOctets(LeAudioMode.AUTO).firstOrNull() ?: 0
+                        val output = spec.copy(octetsPerFrame = octets.coerceAtLeast(spec.minOctetsPerFrame))
+                        if (none { output.matchesManualOutput(it) }) add(output)
+                    }
+                }
+            }
+        }
+    }.mediaOutputsIfAvailable()
+
     fun selectPreferredOutputs(
         selectable: List<LeAudioCodecSpec>, current: LeAudioCodecSpec?, mode: LeAudioMode, unlockOpus: Boolean,
     ): List<LeAudioCodecSpec> {
@@ -188,7 +248,7 @@ internal object LeAudioPolicy {
             // 能力のビット列を単一のレートに解決した後で、低遅延時の下限を適用する。
             mode != LeAudioMode.LOW_LATENCY || current == null || current.sampleRate <= 0 ||
                 it.sampleRate >= current.sampleRate
-        }.flatMap { spec ->
+        }.mediaOutputsIfAvailable().flatMap { spec ->
             // 固定値と未指定の候補を混在させても、実際に要求するバイト数で比較する。
             spec.frameOctets(mode).map { spec.copy(priority = CODEC_PRIORITY_HIGHEST, octetsPerFrame = it) }
         }.sortedWith(order.reversed())
@@ -211,11 +271,12 @@ internal object LeAudioPolicy {
         val type = targetOutput.codecType
         val input = selectableInput.filter { it.codecType == type }
             .maxWithOrNull(compareBy<LeAudioCodecSpec> { it.frameDuration and targetOutput.frameDuration != 0 }
+                .thenBy { it.sampleRate and targetOutput.sampleRate != 0 }
                 .thenBy { it.sampleRate.takeHighestOneBit() }.thenBy { it.priority })
             ?: currentInput?.takeIf { it.codecType == type }
             ?: LeAudioCodecSpec(codecType = type)
-        // 入力には出力のモードを適用せず、フレーム長だけを合わせる。
-        val resolved = input.resolve(LeAudioMode.AUTO, targetOutput.frameDuration)
+        // 複数の能力を含む入力でも、出力と同じフレーム長とサンプルレートを優先する。
+        val resolved = input.resolve(LeAudioMode.AUTO, targetOutput.frameDuration, targetOutput.sampleRate)
         val octets = if (type == CODEC_LC3) resolved.frameOctets(LeAudioMode.AUTO).firstOrNull() ?: 0
             else resolved.octetsPerFrame
         // 入力だけでも優先度が -1 だとネイティブが入出力の設定を消去する。
@@ -247,31 +308,45 @@ internal object LeAudioPolicy {
         else -> "#$type"
     }
 
+    private fun rateKhz(rate: Int) = when (rate) {
+        SAMPLE_RATE_8000 -> "8"
+        SAMPLE_RATE_16000 -> "16"
+        SAMPLE_RATE_24000 -> "24"
+        SAMPLE_RATE_32000 -> "32"
+        SAMPLE_RATE_44100 -> "44.1"
+        SAMPLE_RATE_48000 -> "48"
+        SAMPLE_RATE_88200 -> "88.2"
+        SAMPLE_RATE_96000 -> "96"
+        else -> null
+    }
+
+    private fun bitDepth(bits: Int) = when (bits) {
+        BITS_PER_SAMPLE_16 -> 16
+        BITS_PER_SAMPLE_24 -> 24
+        BITS_PER_SAMPLE_32 -> 32
+        else -> null
+    }
+
+    private fun durationMs(frame: Int) = when (frame) {
+        FRAME_7500 -> "7.5"
+        FRAME_10000 -> "10"
+        FRAME_20000 -> "20"
+        else -> null
+    }
+
+    fun outputLabel(spec: LeAudioCodecSpec, bitrate: Boolean = true) = listOfNotNull(
+        spec.vendorLabel ?: codecName(spec.codecType),
+        rateKhz(spec.sampleRate)?.let { "$it kHz" },
+        bitDepth(spec.bitsPerSample)?.let { "$it bit" },
+        durationMs(spec.frameDuration)?.let { "$it ms" },
+        if (bitrate) estimateBitrateKbps(spec)?.let { "$it kbps" } else null,
+    ).joinToString(" · ")
+
     fun formatCodecShort(spec: LeAudioCodecSpec?): String {
         if (spec == null) return "-"
-        val rate = when (spec.sampleRate) {
-            SAMPLE_RATE_8000 -> "8k"
-            SAMPLE_RATE_16000 -> "16k"
-            SAMPLE_RATE_24000 -> "24k"
-            SAMPLE_RATE_32000 -> "32k"
-            SAMPLE_RATE_44100 -> "44.1k"
-            SAMPLE_RATE_48000 -> "48k"
-            SAMPLE_RATE_88200 -> "88.2k"
-            SAMPLE_RATE_96000 -> "96k"
-            else -> null
-        }
-        val bits = when (spec.bitsPerSample) {
-            BITS_PER_SAMPLE_16 -> "16b"
-            BITS_PER_SAMPLE_24 -> "24b"
-            BITS_PER_SAMPLE_32 -> "32b"
-            else -> null
-        }
-        val duration = when (spec.frameDuration) {
-            FRAME_7500 -> "7.5ms"
-            FRAME_10000 -> "10ms"
-            FRAME_20000 -> "20ms"
-            else -> null
-        }
+        val rate = rateKhz(spec.sampleRate)?.let { "${it}k" }
+        val bits = bitDepth(spec.bitsPerSample)?.let { "${it}b" }
+        val duration = durationMs(spec.frameDuration)?.let { "${it}ms" }
         val bytes = when {
             spec.octetsPerFrame > 0 -> "${spec.octetsPerFrame}B" +
                 (estimateBitrateKbps(spec)?.let { "(${it}kbps)" } ?: "")

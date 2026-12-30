@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | **Türkçe** | [Español](README.es.md)
 
-**Son sürüm `v0.3.39`**
+**Son sürüm `v0.3.42`**
 
 Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodeklerinin kilidini açan, genişleten ve alıcı modu ekleyen bir Vector (Xposed) modülüdür.  
 **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus ve SBC XQ** kodeklerini kullanın veya Galaxy cihazınızı bir **Bluetooth ses alıcısına (A2DP Sink)** dönüştürün.
@@ -12,19 +12,20 @@ Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodekle
 ## Neler Yapar
 
 - **Kısıtlı Bluetooth kodeklerinin kilidini açar**: Stok **SBC / AAC / aptX / LDAC / SSC** kodeklerinin yanında **aptX HD**, **LHDC v5** ve **Opus (A2DP)** kodeklerini etkinleştirir.
+- **Ses denetimleri (Audio Control) sekmesi (uygulama içi canlı geçiş)**: Geliştirici Seçenekleri'ne girip çıkmaya gerek kalmadan bağlı A2DP kodeğini, örnekleme hızını, bit derinliğini, kanal modunu, LDAC ses kalitesini, LHDC v5 bit hızını, SBC XQ'yu ve düşük gecikme modunu (LL / ULL); ayrıca cihaz bazlı LE Audio AÇIK/KAPALI durumunu, profil/çıkış yapılandırmasını ve oyun modunu uygulama içinden gerçek zamanlı olarak görüntüleyip değiştirebilirsiniz (işletim sistemi ayarlarıyla çift yönlü senkronize çalışır).
 - **LHDC v5 geliştirmeleri (Android 17 / One UI 9 çalışma zamanı yaması ve bit hızı seçici)**:
   - Android 17 / One UI 9 üzerinde Samsung'un yerleşik LHDC v5 kodlayıcısında oluşan oynatma hatalarını ve çökmeleri gidermek için ARM64 komut deseni doğrulamasına dayalı güvenli çalışma zamanı yamalarını (taşma kontrolleri, SEH kodek yapılandırması ve çift ses kuyruğu işleme) otomatik olarak uygular.
-  - Ayarlar içinden doğrudan **LHDC v5 bit hızını** seçebilirsiniz: **Otomatik (Auto) / 500 kbps / 900 kbps / 1000 kbps** (alıcı cihaz gerçek bit hızını sınırlayabilir).
+  - **Ses denetimleri** (Audio Control) sekmesinden doğrudan **LHDC v5 bit hızını** seçebilirsiniz: **Otomatik (Auto) / 500 kbps / 900 kbps / 1000 kbps** (alıcı cihaz gerçek bit hızını sınırlayabilir).
 - **SBC XQ genişletmesi (EDR 3M sınırına kadar Dual Channel)**:
   - Dual Channel destekli cihazlarda standart SBC'yi (en fazla 328 kbps) **44,1 kHz'de 618 kbps'ye (bitpool 53)** ve **48 kHz'de 648 kbps'ye (bitpool 51)** kadar genişletir.
   - **Kapalı**, **Otomatik (önerilen — EDR 3M dahilinde desteklenen en yüksek bitpool)**, **EDR 3M · En yüksek kalite (618 / 648 kbps)**, **EDR 3M · Kararlı (552 / 600 kbps, bitpool 47)** veya **EDR 2M · Kararlı (453 / 492 kbps, bitpool 38)** modlarından birini seçebilirsiniz.
-  - **Standart (AOSP yazılım) ve Samsung offload kodlayıcı geçişi**: Samsung ADSP, SBC için yalnızca Joint Stereo ve Mono desteklediğinden, SBC XQ etkinleştirildiğinde yalnızca SBC AOSP yazılım kodlayıcısına geçer; diğer tüm kodeklerin ADSP offload ayarları korunur. Companion'daki Bluetooth Audio HAL yaması ayrıca **Dual Channel (kanal modu) ve örnekleme hızı (44,1 / 48 kHz)** kısıtlamalarını da kaldırır. Desteklemeyen cihazlar, yetersiz bitpool veya reddedilen yapılandırmalar otomatik olarak standart SBC'ye geri döner.
+  - **Standart (AOSP yazılım) ve Samsung offload kodlayıcı arasında canlı geçiş**: Samsung ADSP, SBC için yalnızca Joint Stereo ve Mono desteklediğinden, dinamik offload geçidi yalnızca SBC'yi AOSP yazılım kodlayıcısı ile Samsung stok offload arasında canlı olarak geçirir — Bluetooth'u yeniden başlatmaya (KAPAT/AÇ) gerek kalmadan mod değişiklikleri ve açma/kapama (standart SBC ⇔ SBC XQ) anında canlı olarak uygulanırken diğer tüm kodeklerin ADSP offload ayarları korunur (yalnızca desteklenmeyen ortamlarda senkronizasyon başlığıyla bilgilendirme yapılır). Companion'daki Bluetooth Audio HAL yaması ayrıca **Dual Channel (kanal modu) ve örnekleme hızı (44,1 / 48 kHz)** kısıtlamalarını da kaldırır. Desteklemeyen cihazlar, yetersiz bitpool veya reddedilen yapılandırmalar otomatik olarak standart SBC'ye geri döner.
 - **aptX Adaptive ve aptX Lossless (deneysel)**: Dahili Companion modülünü kurarak Snapdragon ADSP tabanlı **aptX Adaptive (44,1 / 48 / 96 kHz)** ve **aptX Lossless (QHS, 44,1 kHz)** desteğini etkinleştirin.
 - **QHS / aptX Adaptive kararlılığı ve bağlantı kurtarma**:
   - Geliştirilmiş Samsung A2DP yapılandırma yanıt takibi ve yeniden deneme mantığı, aptX Adaptive için AVDTP uzlaşma hatalarından otomatik kurtarmayı ve doğru QHS durum senkronizasyonunu sağlar.
   - **Çoklu bağlantı (multipoint), yeniden başlatma sonrası ilk bağlantı ve SBC XQ geçişinde hoparlöre düşme kurtarması**: A2DP çıkış kaydı başarısız olup sesin telefon hoparlörüne yönlendirildiği durumları (yeniden başlatma sonrası ilk bağlantı, multipoint bağlantılar, SBC XQ geçişleri ve VoIP aramaları dahil) algılar ve Bluetooth ses yönlendirmesini otomatik olarak geri yükler.
-  - **Uygulama içi Bluetooth işlemini yeniden başlatma ve senkronizasyon başlığı**: Ayarlar ile canlı Bluetooth durumu arasında fark oluştuğunda (ör. bekleyen SBC kodlayıcı geçişi veya etkin olmayan kancalar) senkronizasyon başlığı gösterir ve `com.android.bluetooth` işlemini tek dokunuşla yeniden başlatmanızı sağlar (root gerekir).
-- **ADSP donanım offload genişletmesi**: Daha düşük güç tüketimi ve kararlı oynatma için **aptX HD**, **AAC** ve **LDAC** kodeklerinde ADSP donanım offload desteğini genişletir.
+  - **Uygulama içi Bluetooth işlemini yeniden başlatma ve senkronizasyon başlığı**: Ayarlar ile canlı Bluetooth durumu arasında fark oluştuğunda (ör. etkin olmayan kancalar veya SBC kodlayıcı geçişi için yeniden başlatma gerektiren ortamlar) senkronizasyon başlığı gösterir ve `com.android.bluetooth` işlemini tek dokunuşla yeniden başlatmanızı sağlar (root gerekir).
+- **ADSP donanım offload genişletmesi ve AVDTP kararlılığı**: Daha düşük güç tüketimi ve kararlı oynatma için **aptX HD**, **AAC** ve **LDAC** kodeklerinde ADSP donanım offload desteğini genişletir. AVDTP `SETCONFIG` üzerindeki geçici çakışma retlerine yönelik genel otomatik yeniden deneme mekanizması, AAC offload ve kodek geçişleri sırasında istenmeyen geri düşmeleri önler.
 - **Kodek önceliği ve düşük gecikme modu**: Stok sıralama, yüksek kalite önceliği, düşük gecikme önceliği veya özel sıralama seçebilir; isteğe bağlı Düşük Gecikme (LL / ULL) modunu etkinleştirebilirsiniz.
 - **Hızlı örnekleme hızı (kHz) geçişi**: Olay tabanlı `system_server` kancaları (boşta sıfır uyanma) A2DP yapılandırma değişiklikleri sırasında gereksiz sessize alma ve yumuşak geçişleri önler. Desteklenen cihazlarda Companion'ın Audio Policy Manager (APM) yaması sesin geri gelme süresini daha da kısaltır.
 - **LE Audio geliştirmeleri (deneysel)**: Üçüncü taraf çift modlu kulaklıklardaki (Bluetooth Classic + LE Audio) Samsung LE Audio kısıtlamalarını kaldırır; yeniden eşleştirmeden tek dokunuşla yeniden keşfedip bağlanabilirsiniz.
@@ -47,17 +48,17 @@ Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodekle
 
 | Kodek | Gönderme (Source) | Alma (Sink) | ADSP Offload | Gereksinimler | Notlar |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | Özel | Companion + QHS AÇIK (yeniden başlatma) | **Yalnızca 44,1 kHz.** 5/6 GHz Wi-Fi (veya Wi-Fi KAPALI) ve uyumlu kulaklık gerekir |
-| **aptX Adaptive** | ✅ | — | Özel | Companion (yeniden başlatma) | 44,1 / 48 / 96 kHz (24-bit). Düşük gecikme (LL/ULL) yalnızca 48 kHz'dir |
+| **aptX Lossless** | ✅ | — | Özel | Companion + QHS AÇIK (genellikle yeniden başlatmadan anında uygulanır) | **Yalnızca 44,1 kHz.** 5/6 GHz Wi-Fi (veya Wi-Fi KAPALI) ve uyumlu kulaklık gerekir |
+| **aptX Adaptive** | ✅ | — | Özel | Companion (genellikle yeniden başlatmadan anında uygulanır) | 44,1 / 48 / 96 kHz (24-bit). Düşük gecikme (LL/ULL) yalnızca 48 kHz'dir |
 | **aptX HD** | ✅ | — | ✅ | Yalnızca uygulama | Hem yazılım hem donanım offload destekler |
 | **LHDC v5** | ✅ | — | — | Yalnızca uygulama | Dahili kodlayıcının kilidini açar. Android 17 / One UI 9 çalışma zamanı yaması ve bit hızı seçici (Auto / 500 / 900 / 1000 kbps) içerir |
 | **Opus (A2DP)** | ✅ | ✅ | — | Yalnızca uygulama | Hem gönderme hem alma desteklenir |
 | **LDAC** | ✅ (stok) | — | ✅ (isteğe bağlı) | Yalnızca uygulama (\*) | \*Tüm kalite modlarında offload için Companion önerilir (varsayılan kapalı) |
 | **AAC** | ✅ (stok) | ✅ | ✅ | Yalnızca uygulama | iPhone / Mac'ten yüksek kaliteli ses alımı |
-| **SBC XQ** | ✅ (isteğe bağlı) | — | — (AOSP SW) | Yalnızca uygulama (geçişte BT yeniden başlatma) | Dual Channel 618 / 648 kbps'ye kadar (44,1 / 48 kHz); stok SBC ile değiştirilebilir |
+| **SBC XQ** | ✅ (isteğe bağlı) | — | — (AOSP SW) | Yalnızca uygulama (anında canlı geçiş) | Dual Channel 618 / 648 kbps'ye kadar (44,1 / 48 kHz); stok SBC ile değiştirilebilir |
 | **aptX / SBC / SSC** | ✅ (stok) | Yalnızca SBC ✅ | ✅ (stok) | Yalnızca uygulama | Stok kodekler tam olarak kullanılabilir kalır |
 
-- Kilidi açılan kodekler Geliştirici Seçenekleri (**Bluetooth Ses Kodeki**) altında da görünür ve örnekleme hızları (44,1 / 48 / 96 kHz) oynatma sırasında anlık olarak değiştirilebilir.
+- Kilidi açılan kodekler **Ses denetimleri** sekmesinde ve Geliştirici Seçenekleri (**Bluetooth Ses Kodeki**) altında da görünür; örnekleme hızları (44,1 / 48 / 96 kHz) oynatma sırasında anlık olarak değiştirilebilir.
 - aptX Adaptive / Lossless ayrıntılı davranışı, kısıtlamaları ve gerçek cihaz ADSP ölçümleri için [aptX Adaptive / Lossless (QHS) Specifications & Constraints](APTX_ADAPTIVE_LOSSLESS_SPECS.en.md) belgesine bakın.
 
 **LE Audio / HFP**
@@ -98,11 +99,11 @@ Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodekle
 ## Companion Kullanımı (İsteğe Bağlı)
 
 1. Uygulamanın **Ayarlar** sekmesinde **aptX Adaptive (R2.1 / R2.2)** altındaki **Dahili modülü kur** seçeneğine dokunun ve root izni verin.
-2. Ayarların üst kısmındaki başlıktan **tam yeniden başlatma** yapın (yumuşak yeniden başlatma HAL'i uygulamaz).
-   - Hızlı geçiş için APM yaması desteklenen cihazlarda uygulanır. Durumunu tanılama raporundaki `[Snapshot]` altında `apm_fast_switch` değerinden görebilirsiniz.
-3. aptX Adaptive kullanmak için **aptX Adaptive (R2.1 / R2.2)** anahtarını açın, Bluetooth'u kapatıp açın ve uyumlu kulaklıkları bağlayın.
-4. **aptX Lossless (QHS, deneysel)** özelliğini denemek için aynı ekranda **aptX Lossless** anahtarını açın ve tekrar **tam yeniden başlatma** yapın.
-   - **Hiçbir fiziksel bölüm veya imzalı ürün yazılımı değiştirilmez.** Her şey bellek içi katman (overlay) üzerinden çalışır (temproot güvenlidir); kapatıp yeniden başlattığınızda stok ayarlara dönülür.
+2. Companion genellikle `mount --bind` ile Audio HAL, `audioserver` ve Bluetooth işlemlerinin otomatik yeniden başlatılması sayesinde **cihazı hiç yeniden başlatmadan (0 tam veya yumuşak yeniden başlatma ile) anında canlı olarak uygulanır** (yalnızca canlı uygulanamayan ortamlarda yeniden başlatma yönlendirmesi gösterilir).
+   - Hızlı geçiş için APM yaması da desteklenen cihazlarda uygulanır. Durumunu tanılama raporundaki `[Snapshot]` altında `apm_fast_switch` değerinden görebilirsiniz.
+3. aptX Adaptive kullanmak için **aptX Adaptive (R2.1 / R2.2)** anahtarını açın ve uyumlu kulaklıkları bağlayın (zaten bağlıysa yeniden bağlayın).
+4. **aptX Lossless (QHS, deneysel)** özelliğini denemek için aynı ekranda **aptX Lossless** anahtarını açın — QHS de `mount --bind` ve Audio HAL / `audioserver` / Bluetooth işlemlerinin otomatik yeniden başlatılmasıyla **cihazı yeniden başlatmaya gerek kalmadan anında canlı olarak uygulanır** (yalnızca canlı uygulamanın mümkün olmadığı ortamlarda yeniden başlatma önerilir).
+   - **Sistem bölümleri veya imzalı ürün yazılımı hiçbir şekilde değiştirilmez.** Tamamen bellek içi katman (overlay) yöntemiyle çalıştığından **temproot** ortamlarında bile son derece rahat ve güvenlidir (kapatmak veya yeniden başlatmak stok ayarlara döndürür).
    - Müzik çalarken **Tanılama** sekmesini açıp **Canlı ADSP verisi yakala (3 sn)** seçeneğine dokunarak canlı QHS durumunu, Bluetooth seviyesini ve Lossless kodlayıcı durumunu kontrol edebilirsiniz.
 
 ---
@@ -111,7 +112,7 @@ Snapdragon işlemcili Samsung Galaxy cihazlarda kısıtlı Bluetooth ses kodekle
 
 - **aptX Lossless / 96 kHz yüksek bit hızları için 5 GHz / 6 GHz Wi-Fi (veya Wi-Fi KAPALI) kullanın**: 2,4 GHz Wi-Fi bağlantısında kalmak Bluetooth birlikte çalışma mekanizmasını etkinleştirir ve bağlantı seviyesini sınırlandırarak Lossless kullanımını engeller ve 96 kHz bit hızını düşürür.
 - **Düşük Gecikme modu (LL / ULL) yalnızca 48 kHz'de çalışır**: 44,1 kHz (Lossless) ve 96 kHz otomatik olarak HQ modunu kullanır. Ses kesintileri artarsa bu modu kapatın.
-- **SBC XQ geçişi**: SBC XQ'yu açıp kapatırken, SBC'nin AOSP yazılım kodlayıcısı ile Samsung stok offload arasında temiz biçimde geçiş yapması için senkronizasyon başlığındaki yönlendirmeyi izleyerek Bluetooth işlemini yeniden başlatın.
+- **SBC XQ geçişi**: Dinamik offload geçidini destekleyen ortamlarda SBC XQ açma/kapama (standart SBC ⇔ SBC XQ) ve mod değişiklikleri Bluetooth'u yeniden başlatmadan anında yansır (yalnızca desteklenmeyen ortamlarda senkronizasyon başlığı üzerinden Bluetooth işlemini yeniden başlatmanız önerilir).
 - **Alıcı (A2DP Sink) yuva sınırı**: Gönderici (Source) tarafındaki 8 kodeğin tamamı etkin olduğunda alıcı (Sink) tarafı yalnızca **SBC + bir diğer kodek (varsayılan AAC)** duyurabilir. Alıcı modunda hem AAC hem Opus kullanmak istiyorsanız kilidi açılmış gönderici kodeklerinden birini devre dışı bırakın.
 - **Sorun giderme**: Ses kesilirse veya beklenmedik şekilde davranırsa ilgili anahtarı kapatıp Bluetooth işlemini yeniden başlatın ya da **Tanılama** sekmesinden çökme korumasını sıfırlayın. Modülü kaldırıp yeniden başlatmak her zaman stok davranışı geri yükler.
 
@@ -139,7 +140,7 @@ APK derlemesi sırasında Android NDK ile Companion ZIP oluşturulup pakete göm
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Yerel C++ birim testleri (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) `app/src/test/cpp` dizinindedir.
+Yerel C++ birim testleri (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `AvdtTransientRetryTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) `app/src/test/cpp` dizinindedir.
 
 </details>
 

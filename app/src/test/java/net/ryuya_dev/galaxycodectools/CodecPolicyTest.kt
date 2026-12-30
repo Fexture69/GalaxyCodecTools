@@ -32,6 +32,35 @@ class CodecPolicyTest {
         assertEquals(requested, config.nativeForOffloading("0=-1,2=3001"))
     }
 
+    @Test fun dynamicGateKeepsSbcInStartupCapabilitiesWhileBlockingLiveOffload() {
+        for (mode in SbcXqMode.entries) {
+            val requested = CodecSettings(sbcXqMode = mode)
+            val configuration = BluetoothConfiguration(requested, false, false)
+            val gated = requested.copy(sbcXqDynamicOffloadGate = true)
+            for (summary in listOf("", "0=0", "1=2001,0=8501", "0=-1")) {
+                assertEquals(requested, configuration.nativeForOffloading(summary, dynamicOffloadGate = true))
+            }
+            assertEquals(SbcXqMode.OFF,
+                configuration.nativeForOffloading("0=8501", dynamicOffloadGate = false).sbcXqMode)
+            assertNull(CodecPolicy.offloadPriority(gated, 0, 1001))
+            assertEquals(8501, CodecPolicy.offloadPriority(gated.copy(preset = PriorityPreset.LOW_LATENCY), 0, 1001))
+            assertEquals(mode == SbcXqMode.OFF, CodecPolicy.isOffloadSupportedCodec(gated, 0, true, 0))
+            assertEquals(CodecPolicy.offloadPriority(requested, 1, 2001), CodecPolicy.offloadPriority(gated, 1, 2001))
+        }
+    }
+
+    @Test fun sbcReconfigurationTracksModeAndMasterButNotUnrelatedSettings() {
+        val off = CodecSettings()
+        val auto = off.copy(sbcXqMode = SbcXqMode.AUTO)
+        assertTrue(auto.sbcXqChangedFrom(off))
+        assertTrue(off.sbcXqChangedFrom(auto))
+        assertTrue(auto.copy(sbcXqMode = SbcXqMode.XQ_452).sbcXqChangedFrom(auto))
+        assertTrue(auto.copy(masterEnabled = false).sbcXqChangedFrom(auto))
+        assertTrue(auto.sbcXqChangedFrom(auto.copy(masterEnabled = false)))
+        assertFalse(off.copy(masterEnabled = false).sbcXqChangedFrom(off))
+        assertFalse(auto.copy(offloadAac = true).sbcXqChangedFrom(auto))
+    }
+
     @Test fun sbcXqRequiresNegotiationAndSoftwareEncoderEvenWithCompanion() {
         for (mode in SbcXqMode.entries) {
             for (status in listOf("", "sbc_xq_ready=1", "sbc_xq_sw_ready=1",

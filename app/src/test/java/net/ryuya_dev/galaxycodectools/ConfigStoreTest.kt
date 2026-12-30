@@ -49,13 +49,16 @@ class ConfigStoreTest {
         for (mode in SbcXqMode.entries) {
             val saved = defaults.copy(sbcXqMode = mode)
             values.clear()
-            saved.copy(sbcXqOffloadSupported = true).writeSettings(values::set, values::set, values::set)
+            saved.copy(sbcXqOffloadSupported = true, sbcXqDynamicOffloadGate = true)
+                .writeSettings(values::set, values::set, values::set)
             assertFalse("sbcXqOffloadSupported" in values)
+            assertFalse("sbcXqDynamicOffloadGate" in values)
             assertEquals(mode.name, values["sbcXqMode"])
             assertFalse("sbcXqForceSoftware" in values)
             assertEquals(saved, read())
             // 旧版の設定値では実行時のオフロード対応を有効にできない。
             values["sbcXqOffloadSupported"] = true
+            values["sbcXqDynamicOffloadGate"] = true
             values["sbcXqForceSoftware"] = false
             assertEquals(saved, read())
             assertEquals(mode == SbcXqMode.OFF, CodecPolicy.isOffloadSupportedCodec(read(), CodecPolicy.CODEC_SBC, true))

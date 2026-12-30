@@ -59,6 +59,56 @@ uint32_t condition(Address pc, Address dest, unsigned cond) {
   return 0x54000000 | ((((dest - pc) >> 2) & 0x7ffff) << 5) | cond;
 }
 
+void checkSbcOffloadGate() {
+  constexpr char name[] = "IsCodecOffloadingEnabled";
+  Fixture f;
+  f.source();
+  f.emit(paciasp);
+  f.reference("aidl/a2dp/codec_status_aidl.cc");
+  f.reference("IsCodecOffloadingEnabledForDevice");
+  const auto core = f.scan();
+  assert(!core.hasSbcOffloadGate() && !core.isCodecOffloadingEnabledConflict);
+  std::array<Address, 3> entries{};
+  for (size_t i = 0; i < entries.size(); ++i) {
+    entries[i] = f.next();
+    f.emit(paciasp);
+    if (i == 1) f.reference("seh_aidl/a2dp/codec_status_aidl.cc");
+    if (i == 2) f.reference("hidl/codec_status_hidl.cc");
+    f.reference(name);
+    f.reference(name, 10);
+    const auto found = f.scan();
+    assert(found.hasSbcOffloadGate() && found.isCodecOffloadingEnabledCount == i + 1);
+    assert(found.isCodecOffloadingEnabled == entries);
+    assert(found.foundMask == core.foundMask && found.conflictMask == core.conflictMask);
+  }
+  const auto expectConflict = [](const Targets &t) {
+    assert(!t.hasSbcOffloadGate() && t.isCodecOffloadingEnabledConflict);
+    assert(!t.isCodecOffloadingEnabledCount && !t.conflictMask);
+    for (auto entry : t.isCodecOffloadingEnabled) assert(!entry);
+  };
+  for (int i = 0; i < 2; ++i) {
+    f.emit(paciasp);
+    f.reference(name);
+    expectConflict(f.scan());
+  }
+  // 一つでも既存の入口と重なれば、他の候補も採用しない。
+  Fixture overlap;
+  overlap.source();
+  overlap.reference(name);
+  overlap.emit(paciasp);
+  overlap.reference(name);
+  const auto reserved = overlap.scan();
+  assert(reserved.supported);
+  expectConflict(reserved);
+  Fixture optional;
+  optional.emit(paciasp);
+  optional.reference("avdt_scb_hdl_setconfig_rej");
+  optional.reference(name);
+  const auto rejection = optional.scan();
+  assert(rejection.avdtSetconfigRej);
+  expectConflict(rejection);
+}
+
 void checkSbcSetCodecConfig() {
   constexpr char success[] = "min/max bitpool: source caps min/max = 0x{:x}/0x{:x} sink info min/max = 0x{:x}/0x{:x}"
                              "result min/max = 0x{:x}/0x{:x}";
@@ -1719,6 +1769,7 @@ void checkAdaptive() {
 }
 
 int main() {
+  checkSbcOffloadGate();
   checkSbcSetCodecConfig();
   checkSbcEncoderInit();
   checkBluetoothProperties();

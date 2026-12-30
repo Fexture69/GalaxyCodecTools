@@ -57,6 +57,7 @@ if customize_hal; then
     installed=1
 else
     rm -f "$target"
+    rmdir "$MODPATH/system/vendor/lib64" "$MODPATH/system/vendor" "$MODPATH/system" 2>/dev/null || true
     ui_print "! Bluetooth Audio HAL のパッチを省略します。"
 fi
 if customize_apm; then

@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | **繁體中文** | [Русский](README.ru.md) | [Português (BR)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**最新版本 `v0.3.39`**
+**最新版本 `v0.3.42`**
 
 專為搭載 Snapdragon 處理器的 Samsung Galaxy 裝置打造的 Vector（Xposed）模組，可解鎖並擴充原廠受限的藍牙音訊編解碼器，同時加入藍牙音訊接收模式。  
 可使用 **aptX HD、aptX Adaptive、aptX Lossless、LHDC v5、Opus 與 SBC XQ**，或將 Galaxy 變成**藍牙音訊接收器（A2DP Sink）**。
@@ -12,19 +12,20 @@
 ## 功能特色
 
 - **解鎖受限的藍牙編解碼器**：啟用 **aptX HD**、**LHDC v5** 與 **Opus (A2DP)**，並與原廠 **SBC / AAC / aptX / LDAC / SSC** 一併使用。
+- **「音訊控制」分頁（應用程式內即時切換）**：無需來回切換開發人員選項，即可在應用程式內即時檢視並變更目前連線的 A2DP 編解碼器、取樣率、位元深度、聲道模式、LDAC 音質、LHDC v5 位元率、SBC XQ、低延遲模式（LL / ULL），以及 LE Audio 的個別裝置開關、播放設定檔／輸出設定與遊戲模式（與系統設定雙向同步）。
 - **LHDC v5 強化（Android 17 / One UI 9 執行階段修補與位元率選擇）**：
   - 針對 Android 17 / One UI 9 環境中三星內建 LHDC v5 編碼器發生的無法播放與閃退問題，依據 ARM64 指令模式驗證自動套用安全的執行階段修補（溢位檢查、SEH 編解碼器設定與雙音訊佇列處理）。
-  - 可直接在設定中選擇 **LHDC v5 位元率**：**自動（Auto）/ 500 kbps / 900 kbps / 1000 kbps**（實際位元率可能會受接收端裝置限制）。
+  - 可直接在**音訊控制**分頁中選擇 **LHDC v5 位元率**：**自動（Auto）/ 500 kbps / 900 kbps / 1000 kbps**（實際位元率可能會受接收端裝置限制）。
 - **SBC XQ 擴充（Dual Channel，最高達 EDR 3M 上限）**：
   - 為支援 Dual Channel 的裝置大幅突破標準 SBC（最高 328 kbps）的上限，擴充至 **44.1 kHz 最高 618 kbps（bitpool 53）** 與 **48 kHz 最高 648 kbps（bitpool 51）**。
   - 可選擇 **關閉**、**自動（建議 — 在 EDR 3M 上限內選擇最高支援的 bitpool）**、**EDR 3M · 最高音質（618 / 648 kbps）**、**EDR 3M · 穩定優先（552 / 600 kbps，bitpool 47）** 或 **EDR 2M · 穩定優先（453 / 492 kbps，bitpool 38）**。
-  - **標準（AOSP 軟體）與三星卸載編碼器切換**：由於三星 ADSP 在 SBC 上僅支援 Joint Stereo 與 Mono，啟用 SBC XQ 時只會將 SBC 切換為 AOSP 軟體編碼器，其他編解碼器的 ADSP 硬體卸載設定皆維持不變。Companion 的 Bluetooth Audio HAL 修補同時可解除 **Dual Channel（聲道模式）與取樣率（44.1 / 48 kHz）** 的限制。若連線裝置不支援、bitpool 不足或拒絕組態，會自動回退至標準 SBC。
+  - **動態卸載閘控實現標準 SBC ⇔ SBC XQ 即時切換**：由於三星 ADSP 在 SBC 上僅支援 Joint Stereo 與 Mono，透過動態卸載閘控機制，**無需開關或重新啟動藍牙**即可將 SBC 在 AOSP 軟體編碼器與三星卸載之間即時切換，模式變更與開關切換（標準 SBC ⇔ SBC XQ）皆當場即時生效，且其他編解碼器的 ADSP 硬體卸載設定皆維持不變（僅在不支援動態切換的環境下透過同步橫幅提示）。Companion 的 Bluetooth Audio HAL 修補同時可解除 **Dual Channel（聲道模式）與取樣率（44.1 / 48 kHz）** 的限制。若連線裝置不支援、bitpool 不足或拒絕組態，會自動回退至標準 SBC。
 - **aptX Adaptive 與 aptX Lossless（實驗性）**：安裝內建的 Companion 模組後，即可透過 Snapdragon ADSP 啟用 **aptX Adaptive（44.1 / 48 / 96 kHz）** 與 **aptX Lossless（QHS，44.1 kHz）**。
 - **QHS / aptX Adaptive 穩定化與連線復原**：
   - 強化三星 A2DP 組態回應追蹤與重試機制，支援 aptX Adaptive 的 AVDTP 協商失敗自動復原，並精準同步 QHS 啟用狀態。
   - **多點連線、重新啟動後首次連線及切換 SBC XQ 時的喇叭回退復原**：自動偵測因 A2DP 輸出註冊失敗而回退至手機喇叭的狀況（包含重新啟動後首次連線、多點連線、切換 SBC XQ 與 VoIP 通話），並自動還原藍牙音訊路由。
-  - **應用程式內重新啟動藍牙程序與同步橫幅**：當設定與藍牙即時狀態不一致（例如 SBC 編碼器切換待生效或部分 Hook 尚未啟用）時會顯示同步橫幅，並可於應用程式內一鍵重新啟動 `com.android.bluetooth`（需要 root 權限）。
-- **ADSP 硬體卸載擴充**：擴充 **aptX HD**、**AAC** 與 **LDAC** 的 ADSP 硬體卸載支援，降低耗電並提升播放穩定度。
+  - **應用程式內重新啟動藍牙程序與同步橫幅**：當設定與藍牙即時狀態不一致（例如部分 Hook 尚未啟用或不支援動態切換環境下的 SBC 編碼器切換待生效）時會顯示同步橫幅，並可於應用程式內一鍵重新啟動 `com.android.bluetooth`（需要 root 權限）。
+- **ADSP 硬體卸載擴充與 AVDTP 穩定化**：擴充 **aptX HD**、**AAC** 與 **LDAC** 的 ADSP 硬體卸載支援以降低耗電並提升播放穩定度；同時針對 AVDTP `SETCONFIG` 的暫時性競爭拒絕提供通用自動重試，防止 AAC 卸載與即時切換編解碼器時發生非預期回退。
 - **編解碼器優先順序與低延遲模式**：可在原廠順序、高音質優先、低延遲優先或自訂順序間切換，並提供選用的低延遲模式（LL / ULL，實驗性）。
 - **取樣率（kHz）快速切換**：事件驅動的 `system_server` Hook（閒置零喚醒）可避免 A2DP 組態變更時產生多餘的靜音與淡入。在支援的裝置上，Companion 的 Audio Policy Manager（APM）修補能進一步縮短音訊恢復前的等待時間。
 - **LE Audio 強化（實驗性）**：解除三星對第三方雙模耳機（傳統藍牙 + LE Audio）的 LE Audio 限制，無需重新配對即可一鍵重新搜尋並連線。
@@ -47,17 +48,17 @@
 
 | 編解碼器 | 發送（Source） | 接收（Sink） | ADSP 卸載 | 必要條件 | 備註 |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | 專用 | Companion + 開啟 QHS（需重新啟動） | **僅限 44.1 kHz。** 需搭配 5/6 GHz Wi-Fi（或關閉 Wi-Fi）與相容耳機 |
-| **aptX Adaptive** | ✅ | — | 專用 | Companion（需重新啟動） | 44.1 / 48 / 96 kHz（24-bit）。低延遲（LL/ULL）僅限 48 kHz |
+| **aptX Lossless** | ✅ | — | 專用 | Companion + 開啟 QHS（通常無需重新啟動，即時套用） | **僅限 44.1 kHz。** 需搭配 5/6 GHz Wi-Fi（或關閉 Wi-Fi）與相容耳機 |
+| **aptX Adaptive** | ✅ | — | 專用 | Companion（通常無需重新啟動，即時套用） | 44.1 / 48 / 96 kHz（24-bit）。低延遲（LL/ULL）僅限 48 kHz |
 | **aptX HD** | ✅ | — | ✅ | 僅需應用程式 | 同時支援軟體與硬體卸載 |
 | **LHDC v5** | ✅ | — | — | 僅需應用程式 | 解鎖內建編碼器。支援 Android 17 / One UI 9 執行階段修補與位元率選擇（Auto / 500 / 900 / 1000 kbps） |
 | **Opus (A2DP)** | ✅ | ✅ | — | 僅需應用程式 | 發送與接收皆支援 |
 | **LDAC** | ✅（原廠） | — | ✅（選用） | 僅需應用程式（\*） | \*全音質模式卸載建議安裝 Companion（預設關閉） |
 | **AAC** | ✅（原廠） | ✅ | ✅ | 僅需應用程式 | 支援接收來自 iPhone / Mac 的高音質音訊 |
-| **SBC XQ** | ✅（選用開啟） | — | —（AOSP 軟體） | 僅需應用程式（切換時重新啟動藍牙） | Dual Channel 最高 618 / 648 kbps（44.1 / 48 kHz）；可與標準 SBC 切換 |
+| **SBC XQ** | ✅（選用開啟） | — | —（AOSP 軟體） | 僅需應用程式（支援即時切換） | Dual Channel 最高 618 / 648 kbps（44.1 / 48 kHz）；可與標準 SBC 切換 |
 | **aptX / SBC / SSC** | ✅（原廠） | 僅 SBC ✅ | ✅（原廠） | 僅需應用程式 | 原廠編解碼器維持完整可用 |
 
-- 解鎖後的編解碼器也會出現在開發人員選項（**藍牙音訊轉碼器**）中，且可於播放期間即時切換取樣率（44.1 / 48 / 96 kHz）。
+- 可透過應用程式內的**音訊控制**分頁或開發人員選項（**藍牙音訊轉碼器**），於播放期間即時切換編解碼器與取樣率（44.1 / 48 / 96 kHz）。
 - 關於 aptX Adaptive / Lossless 的詳細規格、限制與實機 ADSP 實測資料，請參閱 [aptX Adaptive / Lossless (QHS) Specifications & Constraints](APTX_ADAPTIVE_LOSSLESS_SPECS.en.md)。
 
 **LE Audio / HFP**
@@ -97,12 +98,13 @@
 
 ## 使用 Companion 模組（選用）
 
-1. 在應用程式的**設定**分頁中，於 **aptX Adaptive (R2.1 / R2.2)** 下方點選**安裝內建模組**並授予 root 權限。
-2. 從設定畫面上方的橫幅執行**完整重新啟動**（軟重開機無法套用 HAL）。
-   - 快速切換用的 APM 修補會於支援的裝置上自動套用。可在診斷報告 `[Snapshot]` 下的 `apm_fast_switch` 確認套用狀態。
-3. 若要使用 aptX Adaptive，請開啟 **aptX Adaptive (R2.1 / R2.2)**，重新開關藍牙並連線相容耳機。
-4. 若想嘗試 **aptX Lossless（QHS，實驗性）**，請在同一畫面開啟 **aptX Lossless** 並再次執行**完整重新啟動**。
-   - **絕不修改任何實體分割區或已簽署韌體。** 所有運作皆僅透過記憶體覆蓋層（temproot 安全），關閉開關並重新啟動即可還原原廠設定。
+1. 在應用程式的**設定**分頁中，於 **aptX Adaptive (R2.1 / R2.2)** 下方點選**安裝**內建 Companion 模組並授予 root 權限。
+   - 透過 `mount --bind` 以及 Audio HAL / `audioserver` / 藍牙處理程序的自動重新啟動，**通常無需重新啟動裝置（0 次完整重開機或軟重開機）即可當場即時套用生效**（僅在無法即時套用的環境下才會提示重新啟動；在採用元模組機制的 KernelSU / APatch 環境中，僅於需要跨重開機持久生效時才需搭配 Hybrid Mount 等掛載元模組）。
+   - 快速切換用的 APM 修補亦會於支援的裝置上自動套用。可在診斷報告 `[Snapshot]` 下的 `apm_fast_switch` 確認套用狀態。
+2. 若要使用 aptX Adaptive，請開啟 **aptX Adaptive (R2.1 / R2.2)**（若出現提示則重新開關一次藍牙）並連線相容耳機。
+3. 若想嘗試 **aptX Lossless（QHS，實驗性）**，請在同一畫面開啟 **aptX Lossless** 並確認立即啟用。
+   - QHS 的 BT NVM 覆蓋層同樣**通常無需重新啟動裝置即可當場即時套用生效**（僅在無法即時套用的環境下提示重新啟動）。
+   - **絕不修改任何實體系統分割區或已簽署韌體。** 所有運作皆僅透過記憶體覆蓋層且無需重開機，即使在 temproot 環境下也安全順暢（關閉開關或於未持久化時重新啟動即可還原原廠設定）。
    - 音樂播放期間，開啟**診斷**分頁並點選**擷取即時 ADSP 資料（3 秒）**，即可即時確認 QHS 狀態、藍牙等級與 Lossless 編碼器狀態。
 
 ---
@@ -111,7 +113,7 @@
 
 - **使用 aptX Lossless / 96 kHz 高位元率建議連線 5 GHz / 6 GHz Wi-Fi（或關閉 Wi-Fi）**：連線至 2.4 GHz Wi-Fi 會啟用藍牙共存機制並壓低連線等級上限，導致無法達到 Lossless 並限制 96 kHz 位元率。
 - **低延遲模式（LL / ULL）僅支援 48 kHz**：在 44.1 kHz（Lossless）與 96 kHz 下會自動改用高音質（HQ）模式。若斷音變多，請關閉此模式。
-- **切換 SBC XQ**：開啟或關閉 SBC XQ 時，請依同步橫幅的提示重新啟動藍牙程序，確保 SBC 在 AOSP 軟體編碼器與三星原廠卸載之間確實切換。
+- **切換 SBC XQ**：在支援動態卸載閘控的環境下，開啟或關閉 SBC XQ（標準 SBC ⇔ SBC XQ）以及切換各模式皆無需重新啟動藍牙即可立即生效（僅在不支援的環境下，才會透過同步橫幅提示重新啟動藍牙程序）。
 - **接收端（A2DP Sink）同時啟用上限**：當發送端（Source）全部 8 個編解碼器皆啟用時，接收端（Sink）只能同時廣播 **SBC + 另外 1 個編解碼器（預設為 AAC）**。若希望同時接收 AAC 與 Opus，請停用其中 1 個已解鎖的發送端編解碼器。
 - **疑難排解**：若出現無聲或行為異常，請關閉該功能開關並重新啟動藍牙程序，或於**診斷**分頁重設閃退保護。由於完全未動到實體分割區，移除模組並重新啟動隨時都能恢復原廠狀態。
 
@@ -139,7 +141,7 @@
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-原生 C++ 單元測試（`AptxAdaptiveCodecTest`、`AptxLlCodecTest`、`SbcXqCodecTest`、`Lhdcv5RuntimePatchTest`、`ElfScannerTest`、`SinkCodecTest`、`AacLatmParserTest`、`AacSinkDecoderTest`）位於 `app/src/test/cpp`。
+原生 C++ 單元測試（`AptxAdaptiveCodecTest`、`AptxLlCodecTest`、`SbcXqCodecTest`、`Lhdcv5RuntimePatchTest`、`AvdtTransientRetryTest`、`ElfScannerTest`、`SinkCodecTest`、`AacLatmParserTest`、`AacSinkDecoderTest`）位於 `app/src/test/cpp`。
 
 </details>
 

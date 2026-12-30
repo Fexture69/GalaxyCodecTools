@@ -1,6 +1,12 @@
 #!/system/bin/sh
 # 起動元のシェルに依存せず、KernelSU・APatch・Magisk の resetprop を使えるようにする。
 PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH"
+# 前回の起動で使った作業領域だけを削除する。リンクや通常ファイルは残す。
+for live_dir in /data/adb/galaxy_codec_tools_live /data/local/tmp/galaxy_codec_tools_live; do
+    if [ -d "$live_dir" ] && [ ! -L "$live_dir" ]; then
+        rm -rf "$live_dir"
+    fi
+done
 MODDIR=${0%/*}
 vendor_build_id() {
     fingerprint=$(getprop ro.vendor.build.fingerprint | tr -d '\r\n')
@@ -98,10 +104,11 @@ prepare_apm() (
 )
 
 prepare_qhs() (
-    . "$MODDIR/qhs.sh"
     qhs_post
 )
 
 prepare_hal || true
+# APM と QHS の両方で、単独マウントと親の tmpfs を同じ手順で判定する。
+. "$MODDIR/qhs.sh" || exit 1
 prepare_apm || true
 prepare_qhs || true

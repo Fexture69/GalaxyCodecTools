@@ -2,7 +2,7 @@
 
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md) | **Português (BR)** | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
-**Versão mais recente `v0.3.39`**
+**Versão mais recente `v0.3.42`**
 
 Um módulo Vector (Xposed) para dispositivos Samsung Galaxy com Snapdragon que desbloqueia e expande codecs de áudio Bluetooth restritos e adiciona modo receptor.  
 Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transforme seu Galaxy em um **receptor de áudio Bluetooth (A2DP Sink)**.
@@ -12,19 +12,20 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transf
 ## O que ele faz
 
 - **Desbloquear codecs Bluetooth restritos**: ativa **aptX HD**, **LHDC v5** e **Opus (A2DP)** junto aos codecs originais **SBC / AAC / aptX / LDAC / SSC**.
+- **Aba Controles de áudio (Audio Control — alternância ao vivo no app)**: confira e altere em tempo real o codec A2DP conectado, taxa de amostragem, profundidade de bits, modo de canal, qualidade LDAC, taxa de bits do LHDC v5, SBC XQ e modo de baixa latência (LL / ULL), além de ativar/desativar LE Audio por dispositivo, perfil/configuração de saída e modo jogo diretamente no app sem precisar ir e voltar das Opções do Desenvolvedor (com sincronização bidirecional com as configurações do sistema).
 - **Melhorias de LHDC v5 (patch em tempo de execução para Android 17 / One UI 9 e seletor de taxa de bits)**:
   - Aplica automaticamente patches seguros em tempo de execução, validados por padrão de instruções ARM64 (verificações de overflow, configuração de codec SEH e tratamento de fila de áudio duplo), para corrigir falhas de reprodução e travamentos no codificador LHDC v5 nativo da Samsung no Android 17 / One UI 9.
-  - Escolha a **taxa de bits do LHDC v5** diretamente nas Configurações: **Automático (Auto) / 500 kbps / 900 kbps / 1000 kbps** (o dispositivo receptor pode limitar a taxa de bits efetiva).
+  - Escolha a **taxa de bits do LHDC v5** diretamente na aba **Controles de áudio** (Audio Control): **Automático (Auto) / 500 kbps / 900 kbps / 1000 kbps** (o dispositivo receptor pode limitar a taxa de bits efetiva).
 - **Expansão SBC XQ (Dual Channel até o limite de EDR 3M)**:
   - Expande o SBC padrão (até 328 kbps) em dispositivos compatíveis com Dual Channel para até **618 kbps em 44,1 kHz (bitpool 53)** e **648 kbps em 48 kHz (bitpool 51)**.
   - Escolha entre **Desativado**, **Automático (recomendado — maior bitpool suportado dentro de EDR 3M)**, **EDR 3M · Qualidade máxima (618 / 648 kbps)**, **EDR 3M · Estável (552 / 600 kbps, bitpool 47)** ou **EDR 2M · Estável (453 / 492 kbps, bitpool 38)**.
-  - **Alternância entre codificador padrão (software AOSP) e offload da Samsung**: como o ADSP da Samsung suporta apenas Joint Stereo e Mono para SBC, ativar o SBC XQ alterna somente o SBC para o codificador por software AOSP, mantendo o offload ADSP intacto para todos os outros codecs. O patch do Bluetooth Audio HAL do Companion também desbloqueia as restrições de **Dual Channel (modo de canal) e taxa de amostragem (44,1 / 48 kHz)**. Dispositivos incompatíveis, bitpool insuficiente ou configurações rejeitadas voltam automaticamente para o SBC padrão.
+  - **Alternância ao vivo entre codificador padrão (software AOSP) e offload da Samsung**: como o ADSP da Samsung suporta apenas Joint Stereo e Mono para SBC, o gate dinâmico de offload alterna somente o SBC ao vivo entre o codificador por software AOSP e o offload da Samsung — mudanças de modo e ativação/desativação (SBC padrão ⇔ SBC XQ) entram em vigor imediatamente sem reiniciar o Bluetooth (desligar/ligar), mantendo o offload ADSP intacto para todos os outros codecs (apenas em ambientes sem suporte o banner de sincronização orienta o reinício). O patch do Bluetooth Audio HAL do Companion também desbloqueia as restrições de **Dual Channel (modo de canal) e taxa de amostragem (44,1 / 48 kHz)**. Dispositivos incompatíveis, bitpool insuficiente ou configurações rejeitadas voltam automaticamente para o SBC padrão.
 - **aptX Adaptive e aptX Lossless (experimental)**: instale o módulo Companion integrado para ativar **aptX Adaptive (44,1 / 48 / 96 kHz)** e **aptX Lossless (QHS, 44,1 kHz)** via Snapdragon ADSP.
 - **Estabilidade QHS / aptX Adaptive e recuperação de conexão**:
   - Rastreamento aprimorado das respostas de configuração A2DP da Samsung e lógica de novas tentativas permitem recuperação automática de falhas na negociação AVDTP do aptX Adaptive e sincronização precisa do estado QHS.
   - **Recuperação de fallback para o alto-falante em conexões multiponto, primeira conexão após reinicialização e troca do SBC XQ**: detecta falhas de registro da saída A2DP que redirecionam o áudio para o alto-falante do celular (incluindo primeira conexão após reiniciar, multiponto, troca do SBC XQ e chamadas VoIP) e restaura automaticamente o roteamento Bluetooth.
-  - **Reinício do processo Bluetooth no app e banner de sincronização**: exibe um banner de sincronização sempre que as configurações divergem do estado atual do Bluetooth (como troca pendente do codificador SBC ou hooks inativos) e permite reiniciar `com.android.bluetooth` com um toque (requer root).
-- **Offload de hardware ADSP**: expande o offload de hardware ADSP para **aptX HD**, **AAC** e **LDAC**, oferecendo menor consumo de energia e reprodução mais estável.
+  - **Reinício do processo Bluetooth no app e banner de sincronização**: exibe um banner de sincronização sempre que as configurações divergem do estado atual do Bluetooth (como hooks inativos ou ambientes que exigem reinício para alternar o codificador SBC) e permite reiniciar `com.android.bluetooth` com um toque (requer root).
+- **Offload de hardware ADSP e estabilização AVDTP**: expande o offload de hardware ADSP para **aptX HD**, **AAC** e **LDAC**, oferecendo menor consumo de energia e reprodução mais estável. A nova tentativa automática genérica contra rejeições temporárias por conflito no AVDTP `SETCONFIG` evita fallbacks indesejados no offload de AAC e durante a troca de codecs.
 - **Prioridade de codecs e modo de baixa latência**: escolha entre ordem original, prioridade de alta qualidade, prioridade de baixa latência ou ordem personalizada, além do modo opcional de Baixa Latência (LL / ULL).
 - **Troca rápida de taxa de amostragem (kHz)**: hooks orientados a eventos no `system_server` (zero ativações em repouso) evitam silenciamentos e fade-ins desnecessários durante mudanças de configuração A2DP. Em dispositivos compatíveis, o patch do Audio Policy Manager (APM) do Companion reduz ainda mais o tempo até o áudio voltar.
 - **Melhorias de LE Audio (experimental)**: remove as restrições da Samsung para fones dual-mode de terceiros (Bluetooth Classic + LE Audio). Redescubra e conecte-os com um toque sem precisar parear novamente.
@@ -47,17 +48,17 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transf
 
 | Codec | Envio (Source) | Recepção (Sink) | Offload ADSP | Requisitos | Observações |
 |---|:---:|:---:|:---:|---|---|
-| **aptX Lossless** | ✅ | — | Dedicado | Companion + QHS ativado (reiniciar) | **Somente 44,1 kHz.** Requer Wi-Fi 5/6 GHz (ou Wi-Fi desligado) e fone compatível |
-| **aptX Adaptive** | ✅ | — | Dedicado | Companion (reiniciar) | 44,1 / 48 / 96 kHz (24 bits). Baixa latência (LL/ULL) apenas em 48 kHz |
+| **aptX Lossless** | ✅ | — | Dedicado | Companion + QHS ativado (geralmente aplicado ao vivo, sem reiniciar) | **Somente 44,1 kHz.** Requer Wi-Fi 5/6 GHz (ou Wi-Fi desligado) e fone compatível |
+| **aptX Adaptive** | ✅ | — | Dedicado | Companion (geralmente aplicado ao vivo, sem reiniciar) | 44,1 / 48 / 96 kHz (24 bits). Baixa latência (LL/ULL) apenas em 48 kHz |
 | **aptX HD** | ✅ | — | ✅ | Apenas o app | Suporta offload por software e hardware |
 | **LHDC v5** | ✅ | — | — | Apenas o app | Desbloqueia o codificador nativo. Inclui patch em tempo de execução para Android 17 / One UI 9 e seletor de bitrate (Auto / 500 / 900 / 1000 kbps) |
 | **Opus (A2DP)** | ✅ | ✅ | — | Apenas o app | Suportado para envio e recepção |
 | **LDAC** | ✅ (original) | — | ✅ (opcional) | Apenas o app (\*) | \*Companion recomendado para todos os modos de qualidade (offload desativado por padrão) |
 | **AAC** | ✅ (original) | ✅ | ✅ | Apenas o app | Recepção de alta qualidade a partir de iPhone / Mac |
-| **SBC XQ** | ✅ (opcional) | — | — (AOSP SW) | Apenas o app (reiniciar BT ao alternar) | Dual Channel até 618 / 648 kbps (44,1 / 48 kHz); alternável com SBC padrão |
+| **SBC XQ** | ✅ (opcional) | — | — (AOSP SW) | Apenas o app (troca ao vivo) | Dual Channel até 618 / 648 kbps (44,1 / 48 kHz); alternável com SBC padrão |
 | **aptX / SBC / SSC** | ✅ (original) | Apenas SBC ✅ | ✅ (original) | Apenas o app | Codecs originais continuam totalmente disponíveis |
 
-- Os codecs desbloqueados também aparecem nas Opções do Desenvolvedor (**Codec de áudio Bluetooth**), e as taxas de amostragem (44,1 / 48 / 96 kHz) podem ser alternadas ao vivo durante a reprodução.
+- Os codecs desbloqueados também aparecem na aba **Controles de áudio** e nas Opções do Desenvolvedor (**Codec de áudio Bluetooth**), e as taxas de amostragem (44,1 / 48 / 96 kHz) podem ser alternadas ao vivo durante a reprodução.
 - Para detalhes sobre comportamento, limitações e medições reais de ADSP do aptX Adaptive / Lossless, consulte [aptX Adaptive / Lossless (QHS) Specifications & Constraints](APTX_ADAPTIVE_LOSSLESS_SPECS.en.md).
 
 **LE Audio / HFP**
@@ -98,11 +99,11 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transf
 ## Como usar o Companion (Opcional)
 
 1. Na aba **Configurações** do app, em **aptX Adaptive (R2.1 / R2.2)**, toque em **Instalar módulo integrado** e conceda permissão root.
-2. Faça uma **reinicialização completa** pelo banner no topo das Configurações (reinicialização rápida/soft reboot não aplica a HAL).
-   - O patch APM para troca rápida é aplicado nos dispositivos compatíveis. Verifique `apm_fast_switch` em `[Snapshot]` no relatório de diagnóstico para ver o status.
-3. Para usar aptX Adaptive, ative **aptX Adaptive (R2.1 / R2.2)**, desligue/ligue o Bluetooth e conecte fones compatíveis.
-4. Para testar **aptX Lossless (QHS, experimental)**, ative **aptX Lossless** na mesma tela e faça outra **reinicialização completa**.
-   - **Nenhuma partição física ou firmware assinado é modificado.** Tudo funciona apenas via overlay na memória (seguro para temproot); desativar e reiniciar restaura as configurações originais.
+2. O Companion normalmente é **aplicado ao vivo na hora, com 0 reinicializações do aparelho** (sem precisar de reinicialização completa nem soft reboot), por meio de `mount --bind` e do reinício automático dos processos Audio HAL, `audioserver` e Bluetooth (a reinicialização só é orientada nos ambientes em que a aplicação ao vivo não for possível).
+   - O patch APM para troca rápida também é aplicado nos dispositivos compatíveis. Verifique `apm_fast_switch` em `[Snapshot]` no relatório de diagnóstico para ver o status.
+3. Para usar aptX Adaptive, ative **aptX Adaptive (R2.1 / R2.2)** e conecte fones compatíveis (reconecte-os caso já estejam conectados).
+4. Para testar **aptX Lossless (QHS, experimental)**, ative **aptX Lossless** na mesma tela — o QHS também é **aplicado ao vivo no ato, sem reiniciar o aparelho**, via `mount --bind` e reinício automático do Audio HAL / `audioserver` / Bluetooth (a reinicialização só será solicitada se a aplicação ao vivo não estiver disponível no seu ambiente).
+   - **Nenhuma partição do sistema ou firmware assinado é modificada.** Tudo funciona exclusivamente via overlay em memória, sendo prático e seguro mesmo em ambientes **temproot** (desativar ou reiniciar restaura as configurações originais).
    - Durante a reprodução, abra **Diagnóstico** e toque em **Capturar dados ADSP ao vivo (3 s)** para verificar em tempo real o estado QHS, o nível Bluetooth e o estado do codificador Lossless.
 
 ---
@@ -111,7 +112,7 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, Opus e SBC XQ**, ou transf
 
 - **Use Wi-Fi 5 GHz / 6 GHz (ou Wi-Fi desligado) para aptX Lossless / altas taxas em 96 kHz**: permanecer no Wi-Fi 2,4 GHz ativa a coexistência com Bluetooth e limita o nível do link, impedindo o Lossless e reduzindo a taxa de bits em 96 kHz.
 - **O modo de Baixa Latência (LL / ULL) funciona apenas em 48 kHz**: 44,1 kHz (Lossless) e 96 kHz usam automaticamente o modo HQ. Desative-o se ocorrerem mais falhas no áudio.
-- **Alternando o SBC XQ**: ao ativar ou desativar o SBC XQ, siga o aviso no banner de sincronização para reiniciar o processo Bluetooth e garantir a troca limpa entre o codificador por software AOSP e o offload original da Samsung.
+- **Alternando o SBC XQ**: em ambientes compatíveis com o gate dinâmico de offload, ativar ou desativar o SBC XQ (SBC padrão ⇔ SBC XQ) e trocar entre os modos têm efeito imediato sem reiniciar o Bluetooth (apenas em ambientes não compatíveis o banner de sincronização orientará a reiniciar o processo Bluetooth).
 - **Limite de slots do receptor (A2DP Sink)**: com todos os 8 codecs de envio (Source) ativados, o lado receptor (Sink) pode anunciar **SBC + um outro codec (AAC por padrão)**. Desative um codec de envio desbloqueado se quiser ativar tanto AAC quanto Opus para recepção.
 - **Solução de problemas**: se o som parar ou se comportar de forma inesperada, desative a opção correspondente e reinicie o processo Bluetooth, ou redefina a proteção contra falhas em **Diagnóstico**. Remover o módulo e reiniciar sempre restaura o comportamento original.
 
@@ -139,7 +140,7 @@ Defina `GALAXY_CODEC_SIGNING_PROPERTIES` apontando para um arquivo externo de pr
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Os testes unitários nativos em C++ (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) ficam em `app/src/test/cpp`.
+Os testes unitários nativos em C++ (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTest`, `Lhdcv5RuntimePatchTest`, `AvdtTransientRetryTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) ficam em `app/src/test/cpp`.
 
 </details>
 

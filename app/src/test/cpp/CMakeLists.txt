@@ -6,7 +6,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
 find_package(JNI REQUIRED)
 set(native_dir ../../main/cpp)
-foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest ElfScannerTest Lhdcv5RuntimePatchTest
+foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest AvdtTransientRetryTest ElfScannerTest Lhdcv5RuntimePatchTest
         LhdcAutoTest LhdcSchedulerTest SbcXqCodecTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE ${native_dir})

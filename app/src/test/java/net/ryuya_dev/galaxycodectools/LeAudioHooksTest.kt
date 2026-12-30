@@ -1,6 +1,9 @@
 package net.ryuya_dev.galaxycodectools
 
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
+import android.content.ContextWrapper
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -308,6 +311,180 @@ class LeAudioHooksTest {
         }
     }
 
+    private class ClassicProfile {
+        val policies = mutableMapOf<BluetoothDevice, Int>()
+        val connects = mutableListOf<BluetoothDevice>()
+        var state = BluetoothProfile.STATE_DISCONNECTED
+        fun getConnectionState(device: BluetoothDevice) = state
+        fun getConnectionPolicy(device: BluetoothDevice) = policies[device] ?: LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN
+        fun setConnectionPolicy(device: BluetoothDevice, policy: Int): Boolean {
+            policies[device] = policy
+            return true
+        }
+        fun connect(device: BluetoothDevice) = connects.add(device)
+    }
+
+    private class ToggleAdapter {
+        val uuids = mutableMapOf<BluetoothDevice, List<String>>()
+        val a2dp = ClassicProfile()
+        val headset = ClassicProfile()
+        var lookups = 0
+        fun getRemoteUuids(device: BluetoothDevice) = uuids[device]
+        fun getA2dpService() = Optional.of(a2dp).also { lookups++ }
+        fun getHeadsetService() = Optional.of(headset).also { lookups++ }
+    }
+
+    private class ToggleService(val group: Int = 7) {
+        val adapterService = ToggleAdapter()
+        val dualUuids = listOf(LeAudioPolicy.UUID_LE_AUDIO, LeAudioPolicy.UUID_A2DP_SINK, LeAudioPolicy.UUID_HFP)
+        val left = BluetoothDevice("00:00:00:00:00:01")
+        val right = BluetoothDevice("00:00:00:00:00:02")
+        val other = BluetoothDevice("00:00:00:00:00:03")
+        var active = listOf(null, left)
+        var connected = listOf(other, right, BluetoothDevice(left.address), BluetoothDevice(right.address))
+        private val currentPolicies = mutableMapOf(left to LeAudioPolicy.CONNECTION_POLICY_ALLOWED)
+        val policies = mutableListOf<Pair<BluetoothDevice, Int>>()
+        val connects = mutableListOf<BluetoothDevice>()
+        val disconnects = mutableListOf<BluetoothDevice>()
+        var rejectPolicy: BluetoothDevice? = null
+        var rejectDisconnect: BluetoothDevice? = null
+
+        fun getActiveDevices() = active
+        fun getConnectedDevices() = connected
+        fun getGroupId(device: BluetoothDevice) = if (device.address == other.address) 8 else group
+        fun getConnectionPolicy(device: BluetoothDevice) =
+            currentPolicies[device] ?: LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN
+        fun setConnectionPolicy(device: BluetoothDevice, policy: Int): Boolean {
+            policies.add(device to policy)
+            if (device === rejectPolicy) return false
+            currentPolicies[device] = policy
+            return true
+        }
+        fun connect(device: BluetoothDevice) = connects.add(device)
+        fun disconnect(device: BluetoothDevice): Boolean {
+            disconnects.add(device)
+            return device !== rejectDisconnect
+        }
+    }
+
+    private val toggleTimers = mutableListOf<Runnable>()
+    private fun toggleHooks() = LeAudioHooks(ContextWrapper(null), profileLoader(), enqueue = Runnable::run,
+        postDelayed = { task, delay ->
+            assertEquals(400L, delay)
+            toggleTimers.add(task)
+        }, removeCallbacks = { toggleTimers.remove(it) }, liveChanged = {}, publish = {})
+
+    @Test fun disablingLeAudioForbidsAndDisconnectsBothEarsOnceWithoutAffectingOtherGroups() = with(ToggleService()) {
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, other))
+        assertEquals(listOf(left, right).map { it to LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN }, policies)
+        assertEquals(listOf(left, right), disconnects)
+        assertTrue(connects.isEmpty())
+    }
+
+    @Test fun disablingLeAudioRestoresOnlyTheClassicProfilesAdvertisedByEachEar() = with(ToggleService()) {
+        adapterService.uuids[left] = dualUuids
+        adapterService.uuids[right] = listOf(LeAudioPolicy.UUID_LE_AUDIO, LeAudioPolicy.UUID_HFP)
+        adapterService.uuids[other] = dualUuids
+        val allowed = LeAudioPolicy.CONNECTION_POLICY_ALLOWED
+        val forbidden = LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN
+        assertEquals(forbidden, adapterService.a2dp.getConnectionPolicy(left))
+        assertEquals(forbidden, adapterService.headset.getConnectionPolicy(left))
+
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, other))
+        assertEquals(listOf(left to forbidden, right to forbidden), policies)
+        assertEquals(listOf(left, right), disconnects)
+        assertEquals(mapOf(left to allowed), adapterService.a2dp.policies)
+        assertEquals(mapOf(left to allowed, right to allowed), adapterService.headset.policies)
+        assertTrue(adapterService.a2dp.connects.isEmpty())
+        assertTrue(adapterService.headset.connects.isEmpty())
+        assertEquals(1, toggleTimers.size)
+        toggleTimers.removeAt(0).run()
+        assertEquals(listOf(left), adapterService.a2dp.connects)
+        assertTrue(adapterService.headset.connects.isEmpty())
+        assertTrue(toggleTimers.isEmpty())
+    }
+
+    @Test fun disablingLeOnlyAudioNeverLooksUpOrChangesClassicProfiles() = with(ToggleService()) {
+        for (device in listOf(left, right)) adapterService.uuids[device] = listOf(LeAudioPolicy.UUID_LE_AUDIO)
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, null))
+        assertEquals(listOf(left, right), disconnects)
+        assertEquals(0, adapterService.lookups)
+        assertTrue(toggleTimers.isEmpty())
+        assertTrue(adapterService.a2dp.policies.isEmpty())
+        assertTrue(adapterService.headset.policies.isEmpty())
+        assertTrue(adapterService.a2dp.connects.isEmpty())
+        assertTrue(adapterService.headset.connects.isEmpty())
+    }
+
+    @Test fun disablingLeAudioReconnectsOnlyDisconnectedAllowedProfiles() = with(ToggleService()) {
+        adapterService.uuids[left] = dualUuids
+        adapterService.a2dp.policies[left] = LeAudioPolicy.CONNECTION_POLICY_ALLOWED
+        adapterService.headset.policies[left] = LeAudioPolicy.CONNECTION_POLICY_ALLOWED
+        adapterService.headset.state = BluetoothProfile.STATE_CONNECTED
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, null))
+        assertEquals(listOf(left), adapterService.a2dp.connects)
+        assertTrue(adapterService.headset.connects.isEmpty())
+        adapterService.a2dp.state = BluetoothProfile.STATE_CONNECTING
+        toggleTimers.single().run()
+        assertEquals(listOf(left), adapterService.a2dp.connects)
+    }
+
+    @Test fun delayedA2dpRetryRespectsNewerProfilePolicies() = with(ToggleService()) {
+        adapterService.uuids[left] = dualUuids
+        adapterService.uuids[right] = dualUuids
+        val hooks = toggleHooks()
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, false, null))
+        assertEquals(2, toggleTimers.size)
+        setConnectionPolicy(left, LeAudioPolicy.CONNECTION_POLICY_ALLOWED)
+        adapterService.a2dp.policies[right] = LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN
+        toggleTimers.forEach(Runnable::run)
+        assertTrue(adapterService.a2dp.connects.isEmpty())
+    }
+
+    @Test fun disablingLeAudioLeavesConnectedA2dpAloneWithoutSchedulingARetry() = with(ToggleService()) {
+        adapterService.uuids[left] = listOf(LeAudioPolicy.UUID_LE_AUDIO, LeAudioPolicy.UUID_A2DP_SINK)
+        adapterService.a2dp.policies[left] = LeAudioPolicy.CONNECTION_POLICY_ALLOWED
+        adapterService.a2dp.state = BluetoothProfile.STATE_CONNECTED
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, null))
+        assertTrue(adapterService.a2dp.connects.isEmpty())
+        assertTrue(adapterService.headset.policies.isEmpty())
+        assertTrue(toggleTimers.isEmpty())
+    }
+
+    @Test fun disablingLeAudioRequiresAllPoliciesOrAllDisconnectsToSucceed() = with(ToggleService()) {
+        val hooks = toggleHooks()
+        rejectPolicy = left
+        rejectDisconnect = right
+        assertEquals("failed", hooks.setDeviceLeAudioEnabled(this, false, null))
+        assertEquals(listOf(left, right), policies.map { it.first })
+        assertEquals(listOf(left, right), disconnects)
+        rejectDisconnect = null
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, false, null))
+        rejectPolicy = null
+        rejectDisconnect = left
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, false, null))
+    }
+
+    @Test fun enablingLeAudioChecksEachPolicyEvenAfterTheFirstSuccess() = with(ToggleService()) {
+        adapterService.uuids[left] = dualUuids
+        active = listOf(null, left, right)
+        connected = listOf(left, other)
+        rejectPolicy = right
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, true, null))
+        assertEquals(listOf(left), connects)
+        assertEquals(listOf(right to LeAudioPolicy.CONNECTION_POLICY_ALLOWED), policies)
+        assertTrue(disconnects.isEmpty())
+        assertEquals(0, adapterService.lookups)
+    }
+
+    @Test fun unknownGroupDoesNotCombineUnrelatedConnectedDevices() = with(ToggleService(group = -1)) {
+        active = emptyList()
+        connected = listOf(left, right)
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, null))
+        assertEquals(listOf(left to LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN), policies)
+        assertEquals(listOf(left), disconnects)
+    }
+
     private val native = Native::class.java
     private val first = native.getDeclaredMethod("init", Integer.TYPE, arrayType)
     private val second = native.getDeclaredMethod("init", arrayType, java.lang.Boolean.TYPE)
@@ -540,6 +717,355 @@ class LeAudioHooksTest {
         }
         assertEquals(candidates, sent)
         assertEquals(1, clears)
+    }
+
+    // 実機と同じ反射経路で要求値を読み戻せるよう、設定とビルダーを兼ねる。
+    class ManualCodec {
+        var codecType = 0
+        var codecPriority = 0
+        var sampleRate = 0
+        var bitsPerSample = 0
+        var channelCount = 0
+        var frameDuration = 0
+        var octetsPerFrame = 0
+        var minOctetsPerFrame = 0
+        var maxOctetsPerFrame = 0
+        fun build() = this
+    }
+
+    private class ManualSession(mode: LeAudioMode = LeAudioMode.LOW_LATENCY, gameSupported: Boolean = true) {
+        private val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String) = when (name) {
+                "android.bluetooth.BluetoothLeAudioCodecConfig",
+                "android.bluetooth.BluetoothLeAudioCodecConfig\$Builder" -> ManualCodec::class.java
+                else -> super.loadClass(name)
+            }
+        }
+        private val configs = LeAudioConfigs(loader)
+        val mService = ToggleService()
+        val timers = mutableListOf<Runnable>()
+        val hooks = LeAudioHooks(ContextWrapper(null), loader, enqueue = Runnable::run,
+            postDelayed = { task, _ -> timers.add(task) }, removeCallbacks = { timers.remove(it) },
+            liveChanged = {}, publish = {})
+        val base = CodecSettings(leAudioEnabled = true, leAudioMode = mode)
+        val manual = with(LeAudioPolicy) {
+            LeAudioCodecSpec(CODEC_LC3, CODEC_PRIORITY_HIGHEST, SAMPLE_RATE_48000, BITS_PER_SAMPLE_16,
+                CHANNEL_COUNT_1, FRAME_10000, 120)
+        }
+        val short = manual.copy(frameDuration = LeAudioPolicy.FRAME_7500, octetsPerFrame = 90)
+        val voice = manual.copy(sampleRate = LeAudioPolicy.SAMPLE_RATE_16000, octetsPerFrame = 40)
+        val games = mutableListOf<Boolean>()
+        var failGame = false
+        data class Request(val group: Int, val input: LeAudioCodecSpec, val output: LeAudioCodecSpec, val game: Boolean)
+        val sent = mutableListOf<Request>()
+        var accept = true
+        @Suppress("UNCHECKED_CAST")
+        val groups = hooks.profileField("groups") as MutableMap<Int, LeAudioHooks.Group>
+
+        init {
+            // 初期化済みのネイティブと両グループの能力だけを用意し、以降は実際の通知経路を通す。
+            val codecs = listOf(manual.copy(octetsPerFrame = 0), short.copy(octetsPerFrame = 0),
+                short.copy(sampleRate = LeAudioPolicy.SAMPLE_RATE_32000, octetsPerFrame = 60), voice)
+            hooks.groupStreamStatusChanged(this, mService.group, streaming = true)
+            if (gameSupported) {
+                hooks.javaClass.getDeclaredField("gameMethod").apply { isAccessible = true }
+                    .set(hooks, javaClass.profileMethod("setInGame", java.lang.Boolean.TYPE))
+            }
+            for (id in listOf(7, 8)) {
+                groups[id] = LeAudioHooks.Group(id, selectableInputs = codecs, selectableOutputs = codecs)
+            }
+            hooks.apply(base)
+        }
+
+        fun setInGame(enabled: Boolean) {
+            check((hooks.profileField("ownGameCall") as ThreadLocal<*>).get() == true)
+            check(!failGame)
+            games.add(enabled)
+        }
+
+        fun setCodecConfigPreference(id: Int, input: ManualCodec, output: ManualCodec): Boolean {
+            sent.add(Request(id, requireNotNull(configs.read(input)), requireNotNull(configs.read(output)),
+                games.lastOrNull() == true))
+            return accept
+        }
+
+        fun request(spec: LeAudioCodecSpec?, expectedReason: String = if (accept) "" else "failed") {
+            var result: Pair<Boolean, String>? = null
+            hooks.requestManualOutput(spec) { success, reason -> result = success to reason }
+            assertEquals(expectedReason.isEmpty() to expectedReason, result)
+        }
+
+        fun requestGame(enabled: Boolean, expectedReason: String = "") {
+            var result: Pair<Boolean, String>? = null
+            hooks.requestManualGameMode(enabled) { success, reason -> result = success to reason }
+            assertEquals(expectedReason.isEmpty() to expectedReason, result)
+        }
+
+        fun assertOverride(expected: LeAudioCodecSpec?, gameMode: Boolean? = null) {
+            assertEquals(expected, hooks.profileField("manualOutput"))
+            assertEquals(gameMode, hooks.profileField("manualGameMode"))
+            val group = if (expected != null || gameMode != null) mService.group else null
+            assertEquals(group, hooks.profileField("manualGroupId"))
+        }
+    }
+
+    @Test fun liveSnapshotOmitsInvalidCodecsOnlyForUnusedDirections() = with(ManualSession(LeAudioMode.AUTO)) {
+        val group = groups.getValue(mService.group)
+        val invalid = LeAudioCodecSpec(LeAudioPolicy.CODEC_INVALID)
+        groups[group.id] = group.copy(currentInput = invalid, currentOutput = manual)
+        hooks.activeDeviceChanged(true)
+        val playback = hooks.liveSnapshot(null)
+        assertEquals(manual, playback.currentOutput)
+        assertNull(playback.currentInput)
+        assertTrue(";in=Invalid" in hooks.stateSummary())
+
+        groups[group.id] = group.copy(currentInput = voice, currentOutput = invalid)
+        hooks.activeDeviceChanged(true)
+        val recording = hooks.liveSnapshot(null)
+        assertEquals(voice, recording.currentInput)
+        assertNull(recording.currentOutput)
+    }
+
+    @Test fun manualGameModeSurvivesReconciliationAndTemporaryInactivityUntilAuto() {
+        for (mode in LeAudioMode.entries) with(ManualSession(mode)) {
+            val automatic = mode == LeAudioMode.LOW_LATENCY
+            val initial = hooks.liveSnapshot(null)
+            assertTrue(initial.gameModeAvailable)
+            assertEquals(automatic, initial.inGame)
+            val enabled = !automatic
+            val expected = games + enabled
+            requestGame(enabled)
+            assertEquals(expected, games)
+            assertEquals(enabled, hooks.liveSnapshot(null).inGame)
+            hooks.activeDeviceChanged(true)
+
+            // 片耳だけが残り、アクティブなグループを一時的に取得できない。
+            mService.active = emptyList()
+            hooks.activeDeviceChanged(false)
+            mService.connected = listOf(mService.right)
+            hooks.connectionChanged()
+            hooks.activeDeviceChanged(true)
+            sent.clear()
+            mService.active = listOf(mService.right)
+            hooks.activeDeviceChanged(true)
+            assertOverride(null, enabled)
+            assertEquals(expected, games)
+            // ゲームモードだけの手動指定ではコーデックの自動選択を止めない。
+            assertEquals(mode != LeAudioMode.AUTO, sent.isNotEmpty())
+
+            request(null)
+            assertOverride(null)
+            assertEquals(expected + automatic, games)
+            assertEquals(automatic, hooks.liveSnapshot(null).inGame)
+        }
+    }
+
+    @Test fun gameModeSetWhileInactiveFollowsTheNextGroupUnlessDisconnected() {
+        for (disconnect in listOf(true, false)) with(ManualSession(LeAudioMode.AUTO)) {
+            mService.active = emptyList()
+            hooks.activeDeviceChanged(false)
+            requestGame(true)
+            assertNull(hooks.profileField("manualGroupId"))
+            if (disconnect) {
+                mService.connected = emptyList()
+                hooks.connectionChanged()
+                assertOverride(null)
+            }
+            mService.connected = listOf(mService.left)
+            mService.active = listOf(mService.left)
+            hooks.activeDeviceChanged(true)
+            if (disconnect) {
+                assertOverride(null)
+                assertEquals(listOf(true, false), games)
+            } else {
+                assertOverride(null, true)
+                assertEquals(listOf(true), games)
+            }
+        }
+    }
+
+    @Test fun manualGameModeEndsOnLastDisconnectOrGroupChange() {
+        for (disconnect in listOf(true, false)) with(ManualSession()) {
+            requestGame(false)
+            hooks.activeDeviceChanged(false)
+            assertOverride(null, false)
+            if (disconnect) {
+                mService.connected = listOf(mService.other)
+                hooks.connectionChanged()
+                assertOverride(null)
+                mService.connected = listOf(mService.left)
+            } else {
+                mService.active = listOf(mService.other)
+            }
+            hooks.activeDeviceChanged(true)
+            assertOverride(null)
+            assertEquals(listOf(true, false, true), games)
+        }
+    }
+
+    @Test fun failedGameChangesAndRejectedAutoKeepTheLastSuccessfulChoice() = with(ManualSession()) {
+        requestGame(false)
+        failGame = true
+        requestGame(true, "failed")
+        assertFalse(hooks.liveSnapshot(null).inGame)
+        assertNull((hooks.profileField("ownGameCall") as ThreadLocal<*>).get())
+        failGame = false
+        accept = false
+        request(null)
+        hooks.activeDeviceChanged(true)
+        assertOverride(null, false)
+        assertEquals(listOf(true, false), games)
+    }
+
+    @Test fun missingGameMethodOrNativeInterfaceIsUnsupported() {
+        with(ManualSession(gameSupported = false)) {
+            assertFalse(hooks.liveSnapshot(null).gameModeAvailable)
+            requestGame(true, "unsupported")
+            assertTrue(games.isEmpty())
+            assertOverride(null)
+        }
+        with(ManualSession(LeAudioMode.AUTO)) {
+            hooks.bluetoothOff()
+            requestGame(true, "unsupported")
+            assertTrue(games.isEmpty())
+            assertOverride(null)
+        }
+    }
+
+    @Test fun manual16kIsRejectedBeforeSendingWhen48kIsAvailable() = with(ManualSession()) {
+        val pending = timers.single()
+        sent.clear()
+        request(voice, "not_selectable")
+        assertTrue(sent.isEmpty())
+        assertOverride(null)
+        assertEquals(listOf(true), games)
+        assertSame(pending, timers.single())
+    }
+
+    @Test fun manual48kTenMsSurvivesCisReconfigurationWithoutGameOrAutomaticRetries() = with(ManualSession()) {
+        val stale = timers.single()
+        assertEquals(short, sent.single().output)
+        sent.clear()
+        request(manual)
+        assertEquals(listOf(true, false), games)
+        assertEquals(false, hooks.reloadState()[1])
+        assertEquals(false, hooks.reloadState()[2])
+        assertEquals(ManualSession.Request(7, manual, manual, false), sent.single())
+        assertTrue(timers.isEmpty())
+
+        mService.active = emptyList()
+        hooks.activeDeviceChanged(false)
+        mService.connected = listOf(mService.other, mService.right)
+        hooks.connectionChanged()
+        assertOverride(manual)
+        // アクティブなグループをまだ取得できない時点でもゲームモードを戻さない。
+        hooks.activeDeviceChanged(true)
+        mService.active = listOf(mService.right)
+        hooks.activeDeviceChanged(true)
+        stale.run()
+        hooks.groupStreamStatusChanged(this, 7, streaming = true)
+        assertOverride(manual)
+        assertEquals(7, hooks.reloadState()[3])
+        assertEquals(listOf(true, false), games)
+        assertEquals(listOf(manual), sent.map { it.output })
+        assertTrue(timers.isEmpty())
+    }
+
+    @Test fun manualOutputEndsWhenItsLastDeviceDisconnectsEvenIfAnotherGroupRemains() {
+        for (keepOther in listOf(false, true)) with(ManualSession()) {
+            request(manual)
+            hooks.activeDeviceChanged(false)
+            assertOverride(manual)
+            mService.connected = if (keepOther) listOf(mService.other) else emptyList()
+            hooks.connectionChanged()
+            assertOverride(null)
+            mService.connected = listOf(mService.left)
+            hooks.activeDeviceChanged(true)
+            assertEquals(90, sent.last().output.octetsPerFrame)
+            assertTrue(sent.last().game)
+        }
+    }
+
+    @Test fun anotherActiveGroupReleasesManualOutputEvenAfterAnInactiveInterval() = with(ManualSession()) {
+        request(manual)
+        hooks.activeDeviceChanged(false)
+        mService.active = listOf(mService.other)
+        hooks.activeDeviceChanged(true)
+        assertOverride(null)
+        assertEquals(8, sent.last().group)
+        assertEquals(90, sent.last().output.octetsPerFrame)
+        assertTrue(sent.last().game)
+    }
+
+    @Test fun autoClearsTheManualPreferenceThenRestoresTheConfiguredMode() {
+        for (mode in listOf(LeAudioMode.LOW_LATENCY, LeAudioMode.HIGH_QUALITY)) with(ManualSession(mode)) {
+            val original = sent.single()
+            val lowLatency = mode == LeAudioMode.LOW_LATENCY
+            assertEquals(if (lowLatency) 90 else 155, original.output.octetsPerFrame)
+            assertEquals(lowLatency, original.game)
+            request(manual)
+            sent.clear()
+            request(null)
+            assertOverride(null)
+            val clear = LeAudioPolicy.clearPreferenceSpec(manual)
+            assertEquals(listOf(ManualSession.Request(7, clear, clear, false), original), sent)
+            assertEquals(1, timers.size)
+        }
+    }
+
+    @Test fun standardModeOnlyClearsTheManualPreferenceOnExplicitAuto() = with(ManualSession(LeAudioMode.AUTO)) {
+        request(manual)
+        hooks.activeDeviceChanged(false)
+        hooks.activeDeviceChanged(true)
+        hooks.groupStreamStatusChanged(this, 7, streaming = true)
+        assertOverride(manual)
+        assertEquals(manual, sent.single().output)
+        request(null)
+        assertOverride(null)
+        assertEquals(listOf(manual, LeAudioPolicy.clearPreferenceSpec(manual)), sent.map { it.output })
+        assertTrue(games.isEmpty())
+        assertTrue(timers.isEmpty())
+    }
+
+    @Test fun bluetoothOffNativeReplacementAndRetirementDiscardTheManualGroup() {
+        for (endSession in listOf<LeAudioHooks.() -> Unit>(
+            { bluetoothOff() }, { groupStreamStatusChanged(Any(), 7, streaming = false) }, { retire() },
+        )) with(ManualSession()) {
+            request(manual)
+            requestGame(false)
+            hooks.endSession()
+            assertOverride(null)
+        }
+    }
+
+    @Test fun rejectedChangesKeepThePreviousOverrideAndShortFramesKeepGameMode() = with(ManualSession()) {
+        request(short)
+        assertEquals(listOf(true), games)
+        assertOverride(short)
+        accept = false
+        request(manual)
+        assertOverride(short)
+        request(null)
+        assertOverride(short)
+        assertTrue(timers.isEmpty())
+    }
+
+    @Test fun manualOutputSurvivesUnrelatedSettingsUntilLeAudioPolicyChanges() = with(ManualSession(LeAudioMode.AUTO)) {
+        request(manual)
+        requestGame(true)
+        for (next in listOf(base.copy(sbcXqMode = SbcXqMode.AUTO), base.copy(unlockAptxHd = false),
+            base.copy(keepHighQualityInVoip = true), base.copy(disableBluetoothMic = true))) {
+            hooks.apply(next)
+            assertOverride(manual, true)
+        }
+        for (next in listOf(base.copy(leAudioEnabled = false), base.copy(leAudioMode = LeAudioMode.HIGH_QUALITY),
+            base.copy(leAudioUnlockOpus = true))) {
+            hooks.apply(base)
+            request(manual)
+            requestGame(true)
+            hooks.apply(next)
+            assertOverride(null)
+        }
     }
 
     @Test fun autoOrOffClearsOnceEvenWhenThereWereNoSelectableCodecs() {

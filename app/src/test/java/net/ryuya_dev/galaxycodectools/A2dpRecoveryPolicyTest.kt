@@ -2,13 +2,67 @@ package net.ryuya_dev.galaxycodectools
 
 import net.ryuya_dev.galaxycodectools.A2dpRecoveryPolicy.Trigger
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class A2dpRecoveryPolicyTest {
     private val sbc = 0x1f000000
     private val offload = 0x200000
+
+    @Test fun optionalCodecSyncRestoresDepthAfterReentryAndExceptionsOnTheCallingThreadOnly() {
+        val sync = OptionalCodecSync()
+        assertFalse(sync.active)
+        assertThrows(IllegalStateException::class.java) {
+            sync.intercept {
+                assertTrue(sync.active)
+                assertTrue(sync.intercept { sync.active })
+                assertTrue(sync.active)
+                var otherActive = true
+                Thread { otherActive = sync.active }.apply { start() }.join()
+                assertFalse(otherActive)
+                error("自動同期に失敗")
+            }
+        }
+        assertFalse(sync.active)
+    }
+
+    @Test fun onlyHighestSbcPriorityProtectsTheSelectedDeviceDuringAutomaticSync() {
+        val guard = ExplicitSbcGuard<String>()
+        guard.onCodecPreference("first", 0, 8501)
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("first", true))
+        guard.onCodecPreference("first", 0, 1_000_000)
+        assertTrue(guard.shouldSuppressEnableOptionalCodecs("first", true))
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("second", true))
+        guard.onCodecPreference("first", 0, 8501)
+        assertTrue(guard.shouldSuppressEnableOptionalCodecs("first", true))
+    }
+
+    @Test fun manualHdAudioAndOtherCodecSelectionsReleaseOnlyTheirOwnDevice() {
+        val guard = ExplicitSbcGuard<String>()
+        guard.onCodecPreference("first", 0, 1_000_000)
+        guard.onCodecPreference("second", 0, 1_000_000)
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("first", false))
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("first", true))
+        assertTrue(guard.shouldSuppressEnableOptionalCodecs("second", true))
+        guard.onCodecPreference("second", 5, 1_000_000)
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("second", true))
+    }
+
+    @Test fun disconnectionAndBluetoothShutdownDoNotCarrySbcSelectionAcrossConnections() {
+        val guard = ExplicitSbcGuard<String>()
+        guard.onCodecPreference("first", 0, 1_000_000)
+        guard.onCodecPreference("second", 0, 1_000_000)
+        guard.onDeviceDisconnected("first")
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("first", true))
+        assertTrue(guard.shouldSuppressEnableOptionalCodecs("second", true))
+        guard.onCodecPreference("first", 0, 1_000_000)
+        guard.clear()
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("first", true))
+        assertFalse(guard.shouldSuppressEnableOptionalCodecs("second", true))
+    }
 
     @Test fun initialFormatOnlyReplacesUnknownAdaptiveOnAnOffloadEnabledA2dpOutput() {
         fun initial(profile: Int = 2, format: Int = 0, codec: Int? = 5,

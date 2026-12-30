@@ -2,6 +2,7 @@ package net.ryuya_dev.galaxycodectools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -9,6 +10,35 @@ class BluetoothSyncStateTest {
     private val appVersionCode = 42
     private val ready = Snapshot(pid = 10, updatedAt = 1L, hookReady = true, moduleVersionCode = appVersionCode)
     private val xq = CodecSettings(sbcXqMode = SbcXqMode.AUTO, sbcXqOffloadSupported = true)
+
+    @Test fun dynamicGateRequiresAnExactReadyFieldAndIgnoresHitCounts() {
+        val field = "sbc_xq_offload_gate_ready=1"
+        for (status in listOf(field, "state=installed;$field", "$field;sbc_xq_offload_gate_count=3")) {
+            assertTrue(hasSbcXqDynamicOffloadGate(status))
+        }
+        for (status in listOf("", "sbc_xq_offload_gate_ready=0", "old_$field", "${field}0",
+                "sbc_xq_offload_gate_count=3;sbc_xq_offload_gate_hits=1")) {
+            assertFalse(hasSbcXqDynamicOffloadGate(status))
+            assertTrue(needsBluetoothToggleForSbcXq(xq, ready.copy(nativeStatus = status, offloadingSummary = "0=8501")))
+        }
+        val status = "state=installed;$field;sbc_xq_offload_gate_hits=1"
+        assertEquals(nativeStateSignature(status), nativeStateSignature(status + "0"))
+        assertNotEquals(nativeStateSignature(status), nativeStateSignature(status.replace("ready=1", "ready=0")))
+    }
+
+    @Test fun dynamicGateOnlyNeedsRestartToRestoreAnOffloadEntryRemovedAtStartup() {
+        val report = ready.copy(nativeStatus = "state=installed;sbc_xq_offload_gate_ready=1;")
+        for (mode in SbcXqMode.entries) for (master in listOf(false, true)) {
+            val settings = xq.copy(masterEnabled = master, sbcXqMode = mode)
+            for (priority in listOf(8501, 0, -1, -2)) {
+                val initialized = report.copy(offloadingSummary = "1=2001,0=$priority,10=-1")
+                val restart = priority < 0 && (!master || mode == SbcXqMode.OFF)
+                assertEquals(restart, needsBluetoothToggleForSbcXq(settings, initialized))
+                assertEquals(if (restart) BluetoothSyncState.SBC_XQ_ROUTE_MISMATCH else BluetoothSyncState.READY,
+                    BluetoothSyncState.from(initialized, appVersionCode, settings))
+            }
+        }
+    }
 
     @Test fun sbcRestartIsNeededOnlyWhenTheInitializedRouteDiffers() {
         val hardware = ready.copy(offloadingSummary = "0=1001,2=3001,8=8001,-")

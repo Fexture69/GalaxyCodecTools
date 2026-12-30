@@ -45,7 +45,7 @@ internal class A2dpBinding(val method: Method, val status: Field? = null, val va
 
 /** 起動中に直接登録できたフックを維持し、残りだけを一つのブリッジで解決する。 */
 internal class A2dpSymbols(private val loader: ClassLoader) {
-    // 診断用の要求フックは名前と引数が一致した場合に限り、探索やキャッシュには含めない。
+    // 要求フックは名前と引数が一致した場合に限り、探索やキャッシュには含めない。
     fun codecPreference(): Method? = runCatching {
         loader.loadClass(A2dpTarget.STATUS.className).getDeclaredMethod(
             "setCodecConfigPreference", BluetoothDevice::class.java, BluetoothCodecConfig::class.java,
@@ -91,6 +91,23 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
 
     fun setReconfigA2dpCallers(): List<Executable> =
         load(A2dpTarget.EVENT.className)?.instanceMethods { it.name == "updateBtDevToAudio" }.orEmpty()
+
+    fun updateOptionalCodecsSupport() = optionalMethod(A2dpTarget.STATUS.className,
+        "updateOptionalCodecsSupport", Void.TYPE, BluetoothDevice::class.java)
+
+    fun enableOptionalCodecs() = optionalMethod(A2dpTarget.STATUS.className,
+        "enableOptionalCodecs", Void.TYPE, BluetoothDevice::class.java)
+
+    fun optionalCodecCallers(): List<Executable> = buildList {
+        val machine = "com.android.bluetooth.a2dp.A2dpStateMachine"
+        addAll(load(machine)?.instanceMethods { it.name == "processCodecConfigEvent" }.orEmpty())
+        addAll(load("$machine\$Connected")?.instanceMethods { it.name == "enter" && it.parameterCount == 0 }.orEmpty())
+        addAll(load(A2dpTarget.STATUS.className)?.instanceMethods {
+            it.name == "updateOptionalCodecsSupport" || it.name == "connectionStateChanged"
+        }.orEmpty())
+        addAll(load("com.android.bluetooth.a2dp.A2dpServiceBinder")
+            ?.instanceMethods { it.name == "enableOptionalCodecs" }.orEmpty())
+    }
 
     fun updateLowLatencyAudioSupportCallers(): List<Executable> = listOfNotNull(optionalMethod(
         A2dpTarget.STATUS.className, "updateLowLatencyAudioSupport", Void.TYPE, BluetoothDevice::class.java))

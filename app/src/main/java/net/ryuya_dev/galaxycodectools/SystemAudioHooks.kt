@@ -746,6 +746,18 @@ internal class A2dpRecoveryGuard {
     }
 }
 
+// 経路の更新に失敗したときもマイクの指定を解除し、純正の例外をそのまま返す。
+internal inline fun <T> interceptRouteUpdate(proceed: () -> T, update: (Boolean) -> Unit): T {
+    var routeReady = false
+    try {
+        val result = proceed()
+        routeReady = true
+        return result
+    } finally {
+        runCatching { update(routeReady) }.getOrDefault(Unit)
+    }
+}
+
 internal fun formatSystemAudioState(
     state: String, cfg: Long, unmute: Long, nomute: Long, voipSco: Long = 0L, voipA2dp: Long = 0L, voipMic: Long = 0L,
     btMicOff: Boolean = false, micPresets: String = "-", a2dpRecover: Long = 0L, btCodecOffloadHits: Long = 0L,
@@ -891,7 +903,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                     if (blocked) {
                         recordVoipHit(voipScoBlockedHits)
                         false
-                    } else runCatching { chain.proceed() as Boolean }.getOrDefault(false)
+                    } else chain.proceed()
                 }
             }.onFailure { hookWarning("system.voipSco", it) }
         }
@@ -952,11 +964,10 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                 val route = routes.scoCommunicationFallback()
                 register("system.AudioDeviceBroker.preferredCommunicationDevice", method) { chain ->
                     // SCO 要求中は純正が既定機器を破棄するため、優先機器の段階で出力を選ぶ。
-                    val stock = runCatching { chain.proceed() }.getOrElse { return@register null }
-                    val enabled = !retired && settings.routingEnabled
-                    if (!enabled) return@register stock
+                    val stock = chain.proceed()
                     runCatching {
-                        route(requireNotNull(chain.thisObject), enabled, stock)
+                        if (retired || !settings.routingEnabled) return@runCatching stock
+                        route(requireNotNull(chain.thisObject), true, stock)
                             ?.also { recordVoipHit(voipA2dpRoutedHits) }
                     }.getOrNull() ?: stock
                 }
@@ -967,7 +978,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                 val route = routes.a2dpDefault()
                 register("system.AudioDeviceBroker.getDefaultCommunicationDevice", method) { chain ->
                     // 純正処理の例外を既定機器なしと取り違えない。
-                    val stock = runCatching { chain.proceed() }.getOrElse { return@register null }
+                    val stock = chain.proceed()
                     if (stock != null) return@register stock
                     runCatching {
                         route(requireNotNull(chain.thisObject), !retired && settings.routingEnabled)
@@ -980,12 +991,10 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         micPreference = BuiltinMicPreference(loader)
         symbols.updateCommunicationRoute()?.let { method ->
             register("system.AudioDeviceBroker.updateCommunicationRoute", method) { chain ->
-                val updated = runCatching { chain.proceed() }.isSuccess
-                runCatching {
+                interceptRouteUpdate({ chain.proceed() }) { routeReady ->
                     rememberBroker(chain.thisObject)
-                    updateMicPreference(updated)
-                }.getOrDefault(Unit)
-                null
+                    updateMicPreference(routeReady)
+                }
             }
         }
         val messages = symbols.micRouteMessages()
@@ -1068,8 +1077,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             sync.scheduleAsyncSync(forceReport = false)
             false
         }.getOrNull()
-        // 純正判定は一度だけ呼び、判定自体も失敗した場合はミュートを維持する。
-        return decision ?: runCatching { chain.proceed() as Boolean }.getOrDefault(true)
+        return decision ?: (chain.proceed() as Boolean)
     }
 
     private fun recoverA2dp(recovery: A2dpRecovery, chain: Chain, failedMethod: Method?) {
@@ -1126,8 +1134,6 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             copy
         }.getOrNull()
         // 例外時にも同一メッセージを二重に配送しない。
-        return runCatching {
-            if (updated == null) chain.proceed() else chain.proceed(updated)
-        }.getOrNull()
+        return if (updated == null) chain.proceed() else chain.proceed(updated)
     }
 }

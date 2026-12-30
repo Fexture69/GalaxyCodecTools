@@ -31,6 +31,9 @@ class A2dpSymbolsTest {
     private abstract class Service() : Source<List<String>> {
         constructor(enabled: Boolean) : this() { if (enabled) start() }
         fun updateLowLatencyAudioSupport(device: BluetoothDevice) = Unit
+        private fun updateOptionalCodecsSupport(device: BluetoothDevice) = Unit
+        fun enableOptionalCodecs(device: BluetoothDevice) = Unit
+        fun connectionStateChanged(device: BluetoothDevice, state: Int) = Unit
         fun isCurrentPeerCodec(device: BluetoothDevice, type: Int, config: BluetoothCodecConfig?) = config != null
         fun getSupportCodec(device: BluetoothDevice, type: Int) = type
         fun isPeerSupportedCodec(device: BluetoothDevice, type: Int) = type == device.hashCode()
@@ -43,6 +46,30 @@ class A2dpSymbolsTest {
         companion object {
             @JvmStatic fun start(reason: String) = reason
         }
+    }
+
+    private class StateMachine {
+        private fun processCodecConfigEvent(event: String) = Unit
+        class Connected {
+            fun enter() = Unit
+        }
+    }
+
+    @Test fun resolvesOptionalCodecSyncAndItsCallersAcrossTheStateMachineAndService() {
+        val service = Service::class.java
+        val device = BluetoothDevice::class.java
+        val update = service.getDeclaredMethod("updateOptionalCodecsSupport", device)
+        assertEquals(update, symbols.updateOptionalCodecsSupport())
+        assertEquals(service.getDeclaredMethod("enableOptionalCodecs", device), symbols.enableOptionalCodecs())
+        assertEquals(setOf(update, service.getDeclaredMethod("connectionStateChanged", device, Integer.TYPE),
+            StateMachine::class.java.getDeclaredMethod("processCodecConfigEvent", String::class.java),
+            StateMachine.Connected::class.java.getDeclaredMethod("enter"),
+            ServiceBinder::class.java.getDeclaredMethod("enableOptionalCodecs", device)),
+            symbols.optionalCodecCallers().toSet())
+        val missing = A2dpSymbols(javaClass.classLoader!!)
+        assertEquals(null, missing.updateOptionalCodecsSupport())
+        assertEquals(null, missing.enableOptionalCodecs())
+        assertTrue(missing.optionalCodecCallers().isEmpty())
     }
 
     private abstract class SinkService {
@@ -208,6 +235,7 @@ class A2dpSymbolsTest {
     }
 
     private abstract class ServiceBinder : Preference<String> {
+        fun enableOptionalCodecs(device: BluetoothDevice) = Unit
         override fun setCodecConfigPreference(value: String) = Unit
         abstract fun setCodecConfigPreference(value: Int)
         companion object {
@@ -225,6 +253,8 @@ class A2dpSymbolsTest {
         override fun loadClass(name: String): Class<*> = when (name) {
             "com.android.bluetooth.a2dp.A2dpNativeInterface" -> NativeInterface::class.java
             "com.android.bluetooth.a2dp.A2dpServiceBinder" -> ServiceBinder::class.java
+            "com.android.bluetooth.a2dp.A2dpStateMachine" -> StateMachine::class.java
+            "com.android.bluetooth.a2dp.A2dpStateMachine\$Connected" -> StateMachine.Connected::class.java
             "com.android.bluetooth.btservice.AdapterService" -> Adapter::class.java
             "com.android.bluetooth.a2dp.A2dpService" -> Service::class.java
             "com.android.bluetooth.a2dpsink.A2dpSinkService" -> SinkService::class.java
