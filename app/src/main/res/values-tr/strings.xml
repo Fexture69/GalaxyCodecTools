@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">SM-S926B (S926BXXSJEZK1) için yazılım A2DP modu. Snapdragon offload, Companion ve System Framework kancaları devre dışıdır.</string>
     <string name="e2s_mismatch">Stok EZK1 Bluetooth yığını imzası eşleşmedi; yerel kancalar etkinleştirilmedi.</string>
-    <string name="lhdc_bitrate_hint_e2s">Otomatik, EZK1 kuyruk tabanlı ABR (400/320/256 kbps) kullanır. Sabit 1000 kbps destekleyen cihazlarda 48 kHz\'i 96 kHz\'e yükseltir ve 10 ms zamanlama uygular.</string>
+    <string name="lhdc_bitrate_hint_e2s">Otomatik, tam aralıklı EZK1 kuyruk tabanlı ABR kullanır (44,1/48 kHz\'de 240/256–900 kbps, 96 kHz\'de 1000 kbps\'ye kadar). Sabit 1000 kbps destekleyen cihazlarda 48 kHz\'i 96 kHz\'e yükseltir ve 10 ms zamanlama uygular.</string>
 </resources>

@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">SM-S926B (S926BXXSJEZK1) 軟體 A2DP 模式。已停用 Snapdragon 卸載、Companion 與 System Framework 掛鉤。</string>
     <string name="e2s_mismatch">未符合原廠 EZK1 藍牙協定堆疊簽章，原生掛鉤維持停用。</string>
-    <string name="lhdc_bitrate_hint_e2s">自動模式使用 EZK1 佇列深度 ABR（400/320/256 kbps）。選擇 1000 kbps 時會在支援的裝置自動提升至 96 kHz 並啟用 10 ms 排程。</string>
+    <string name="lhdc_bitrate_hint_e2s">自動模式使用 EZK1 全範圍佇列深度 ABR（44.1/48 kHz 下 240/256–900 kbps，96 kHz 下最高 1000 kbps）。選擇 1000 kbps 時會在支援的裝置自動提升至 96 kHz 並啟用 10 ms 排程。</string>
 </resources>

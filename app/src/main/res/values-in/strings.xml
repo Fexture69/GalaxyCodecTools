@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">Mode A2DP perangkat lunak untuk SM-S926B (S926BXXSJEZK1). Offload Snapdragon, Companion, dan hook System Framework dinonaktifkan.</string>
     <string name="e2s_mismatch">Tanda tangan stack Bluetooth EZK1 bawaan tidak cocok; hook native tetap nonaktif.</string>
-    <string name="lhdc_bitrate_hint_e2s">Otomatis memakai ABR kedalaman antrean EZK1 (400/320/256 kbps). 1000 kbps tetap menaikkan 48 kHz ke 96 kHz jika didukung dan memakai pacing 10 ms.</string>
+    <string name="lhdc_bitrate_hint_e2s">Otomatis memakai ABR kedalaman antrean EZK1 rentang penuh (240/256–900 kbps pada 44,1/48 kHz, hingga 1000 kbps pada 96 kHz). 1000 kbps tetap menaikkan 48 kHz ke 96 kHz jika didukung dan memakai pacing 10 ms.</string>
 </resources>

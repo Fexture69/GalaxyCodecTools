@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">Modo A2DP por software para SM-S926B (S926BXXSJEZK1). Se desactivan la descarga Snapdragon, Companion y los hooks de System Framework.</string>
     <string name="e2s_mismatch">La firma de la pila Bluetooth EZK1 de fábrica no coincidió; los hooks nativos permanecieron inactivos.</string>
-    <string name="lhdc_bitrate_hint_e2s">Automático usa ABR por cola de EZK1 (400/320/256 kbps). 1000 kbps fijo promueve 48 kHz a 96 kHz cuando el dispositivo lo anuncia y aplica cadencia de 10 ms.</string>
+    <string name="lhdc_bitrate_hint_e2s">Automático usa ABR por cola de rango completo en EZK1 (240/256–900 kbps a 44,1/48 kHz, hasta 1000 kbps a 96 kHz). 1000 kbps fijo promueve 48 kHz a 96 kHz cuando el dispositivo lo anuncia y aplica cadencia de 10 ms.</string>
 </resources>

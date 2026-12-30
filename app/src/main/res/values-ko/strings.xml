@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">SM-S926B (S926BXXSJEZK1)용 소프트웨어 A2DP 모드입니다. Snapdragon 오프로드, Companion 및 System Framework 훅은 비활성화됩니다.</string>
     <string name="e2s_mismatch">순정 EZK1 블루투스 스택 서명이 일치하지 않아 네이티브 훅이 비활성화되었습니다.</string>
-    <string name="lhdc_bitrate_hint_e2s">자동은 EZK1 큐 깊이 기반 ABR(400/320/256 kbps)을 사용합니다. 1000 kbps 고정 시 지원 기기에서 96 kHz로 승격하고 10 ms 페이싱을 적용합니다.</string>
+    <string name="lhdc_bitrate_hint_e2s">자동은 EZK1 전체 대역 큐 깊이 ABR(44.1/48 kHz에서 240/256–900 kbps, 96 kHz에서 최대 1000 kbps)을 사용합니다. 1000 kbps 고정 시 지원 기기에서 96 kHz로 승격하고 10 ms 페이싱을 적용합니다.</string>
 </resources>

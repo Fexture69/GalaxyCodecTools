@@ -373,5 +373,5 @@
     <string name="e2s_profile">Exynos 2400 (e2s)</string>
     <string name="e2s_hint">SM-S926B (S926BXXSJEZK1) 向けソフトウェア A2DP モードです。Snapdragon オフロード・Companion・System Framework フックは無効化されます。</string>
     <string name="e2s_mismatch">純正 EZK1 Bluetooth スタックの署名と一致しないため、ネイティブフックを停止しました。</string>
-    <string name="lhdc_bitrate_hint_e2s">自動は EZK1 のキュー長ベース ABR (400/320/256 kbps) を使います。1000 kbps 固定時は対応機器で 96 kHz へ昇格し 10 ms ペーシングで送信します。</string>
+    <string name="lhdc_bitrate_hint_e2s">自動は EZK1 のフルレンジ ABR（44.1/48 kHz で 240/256〜900 kbps、96 kHz で最大 1000 kbps）を使います。1000 kbps 固定時は対応機器で 96 kHz へ昇格し 10 ms ペーシングで送信します。</string>
 </resources>
